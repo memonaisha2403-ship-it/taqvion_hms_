@@ -23,20 +23,37 @@ function normalizeVercelUrl(req: IncomingMessage): void {
 type ServerMod = {
   createApiApp: ApiAppFactory;
   getPgSafeDiagnostics?: (err?: unknown) => Record<string, unknown>;
+  isPgCapacityError?: (err?: unknown) => boolean;
 };
 
 let serverMod: ServerMod | null = null;
+let bootCooldownUntil = 0;
+let lastBootDiagnostics: Record<string, unknown> | null = null;
+
+function isCapacityCode(code: string | undefined): boolean {
+  return (
+    code === '53300' ||
+    code === '53400' ||
+    code === '57P03' ||
+    code === 'CONNECTION_TIMEOUT' ||
+    code === 'ETIMEDOUT'
+  );
+}
 
 function sendJsonError(
   res: ServerResponse,
   status: number,
   code: string,
   message: string,
-  diagnostics?: Record<string, unknown>
+  diagnostics?: Record<string, unknown>,
+  retryAfterSeconds?: number
 ): void {
   if (res.headersSent) return;
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
+  if (retryAfterSeconds) {
+    res.setHeader('Retry-After', String(retryAfterSeconds));
+  }
   res.end(JSON.stringify(diagnostics ? { code, message, diagnostics } : { code, message }));
 }
 
@@ -49,6 +66,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     maybeReq._body = true;
   }
 
+  // Short cooldown after SQLSTATE 53300/capacity errors to prevent retry storms on cold/saturated databases
+  if (!appPromise && bootCooldownUntil > Date.now() && lastBootDiagnostics) {
+    const waitSec = Math.max(1, Math.ceil((bootCooldownUntil - Date.now()) / 1000));
+    sendJsonError(
+      res,
+      503,
+      'DATABASE_UNAVAILABLE',
+      'Database is temporarily at connection capacity. Please retry shortly.',
+      lastBootDiagnostics,
+      waitSec
+    );
+    return;
+  }
+
   let app: (req: unknown, res: unknown) => void;
   try {
     if (!appPromise) {
@@ -59,6 +90,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       })();
     }
     app = await appPromise;
+    bootCooldownUntil = 0;
+    lastBootDiagnostics = null;
   } catch (err) {
     appPromise = null;
     const diagnostics = serverMod?.getPgSafeDiagnostics
@@ -67,7 +100,23 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const safeCode = typeof diagnostics.errorCode === 'string' && diagnostics.errorCode
       ? diagnostics.errorCode
       : 'BOOT_FAILED';
-    console.error('[taqvion] vercel boot error:', safeCode);
+    const capacity = serverMod?.isPgCapacityError
+      ? serverMod.isPgCapacityError(err)
+      : isCapacityCode(safeCode);
+    console.error('[taqvion] vercel boot error:', safeCode, capacity ? '(capacity-503)' : '');
+    if (capacity) {
+      bootCooldownUntil = Date.now() + 3000;
+      lastBootDiagnostics = diagnostics;
+      sendJsonError(
+        res,
+        503,
+        'DATABASE_UNAVAILABLE',
+        'Database is temporarily at connection capacity. Please retry shortly.',
+        diagnostics,
+        5
+      );
+      return;
+    }
     sendJsonError(
       res,
       500,

@@ -27,6 +27,7 @@ function getPgMetrics() {
 }
 function getRawConnectionEntry(env = process.env) {
   const candidates = [
+    ["DATABASE_POOLED_URL", env.DATABASE_POOLED_URL],
     ["DATABASE_URL", env.DATABASE_URL],
     ["POSTGRES_URL", env.POSTGRES_URL],
     ["POSTGRES_PRISMA_URL", env.POSTGRES_PRISMA_URL],
@@ -38,10 +39,30 @@ function getRawConnectionEntry(env = process.env) {
   }
   return { url: "", sourceEnv: "" };
 }
+function isLikelyPooledConnection(sourceEnv, host, port) {
+  if (sourceEnv === "DATABASE_POOLED_URL" || sourceEnv === "POSTGRES_PRISMA_URL") return true;
+  const h = host.toLowerCase();
+  if (h.includes("-pooler.") || h.includes("pgbouncer")) return true;
+  if (port === 6543) return true;
+  return false;
+}
+function resolveConfiguredPoolMax(env = process.env) {
+  const defaultMax = env.VERCEL ? 1 : 5;
+  const configuredMax = Number(env.PG_POOL_MAX);
+  if (Number.isFinite(configuredMax) && configuredMax >= 1 && configuredMax <= 20) {
+    return Math.floor(configuredMax);
+  }
+  return defaultMax;
+}
 function getConnectionString() {
   return getRawConnectionEntry().url;
 }
-var PG_BUNDLE_VERSION = "pgstore-tls-strict-v3";
+var PG_BUNDLE_VERSION = "pgstore-tls-strict-v4-serverless-pool";
+function isPgCapacityError(err) {
+  if (!err) return false;
+  const code = sanitizeConnectionErrorCode(err);
+  return code === "53300" || code === "53400" || code === "57P03" || code === "CONNECTION_TIMEOUT" || code === "ETIMEDOUT";
+}
 function getDeploymentVersion() {
   const sha = (process.env.VERCEL_GIT_COMMIT_SHA || "").trim();
   if (sha) return sha.slice(0, 12);
@@ -61,10 +82,11 @@ function detectProvider(host) {
   return "postgresql";
 }
 function findConflictingEnvVars(selectedEnv, selectedHost, env) {
-  const keys = ["DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL", "NEON_DATABASE_URL"];
+  const keys = ["DATABASE_POOLED_URL", "DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL", "NEON_DATABASE_URL"];
   const conflicts = [];
   for (const key of keys) {
     if (key === selectedEnv) continue;
+    if (selectedEnv === "DATABASE_POOLED_URL" && key === "DATABASE_URL") continue;
     const raw = typeof env[key] === "string" ? env[key].trim() : "";
     if (!raw) continue;
     try {
@@ -278,9 +300,11 @@ function resolvePgConnectionConfig(rawUrl, env = process.env) {
 function getPgSafeDiagnostics(err, env = process.env) {
   const entry = getRawConnectionEntry(env);
   const caCheck = parseAndValidateCaCertificate(env.DATABASE_SSL_CA, env.PGSSLROOTCERT || void 0);
+  const gState = getGlobalPgState();
   const base12 = {
     provider: "unconfigured",
     sourceEnv: entry.sourceEnv || "none",
+    isPooled: false,
     conflictingEnvVars: [],
     strippedUrlParams: [],
     caPresent: caCheck.present,
@@ -292,6 +316,11 @@ function getPgSafeDiagnostics(err, env = process.env) {
     tlsVerificationEnabled: false,
     sslMode: "none",
     errorCode: err ? sanitizeConnectionErrorCode(err) : null,
+    poolMax: resolveConfiguredPoolMax(env),
+    poolTotalCount: gState.pool?.totalCount ?? 0,
+    poolIdleCount: gState.pool?.idleCount ?? 0,
+    poolWaitingCount: gState.pool?.waitingCount ?? 0,
+    poolsCreated: gState.poolsCreated,
     deploymentVersion: getDeploymentVersion(),
     pgBundleVersion: PG_BUNDLE_VERSION
   };
@@ -303,6 +332,7 @@ function getPgSafeDiagnostics(err, env = process.env) {
       ...base12,
       provider: cfg.provider,
       sourceEnv: cfg.sourceEnv,
+      isPooled: isLikelyPooledConnection(cfg.sourceEnv, cfg.host, cfg.port),
       conflictingEnvVars: cfg.conflictingEnvVars,
       strippedUrlParams: cfg.strippedUrlParams,
       caPresent: cfg.caValidation.present,
@@ -320,6 +350,7 @@ function getPgSafeDiagnostics(err, env = process.env) {
       const parsed = new URL(entry.url);
       const host = parsed.hostname.toLowerCase();
       base12.provider = detectProvider(host);
+      base12.isPooled = isLikelyPooledConnection(entry.sourceEnv, host, Number(parsed.port) || 5432);
       base12.conflictingEnvVars = findConflictingEnvVars(entry.sourceEnv, host, env);
     } catch {
       base12.errorCode = base12.errorCode || "INVALID_DATABASE_URL";
@@ -328,41 +359,57 @@ function getPgSafeDiagnostics(err, env = process.env) {
     return base12;
   }
 }
-var pool = null;
-var poolKey = "";
-var schemaReady = false;
-var warnedMissingRemoteCa = false;
+var GLOBAL_PG_KEY = "__taqvionPgPoolStateV4";
+function getGlobalPgState() {
+  const g = globalThis;
+  let state = g[GLOBAL_PG_KEY];
+  if (!state) {
+    state = {
+      pool: null,
+      poolKey: "",
+      schemaReady: false,
+      schemaPromise: null,
+      warnedMissingRemoteCa: false,
+      poolsCreated: 0
+    };
+    g[GLOBAL_PG_KEY] = state;
+  }
+  return state;
+}
 function isPgEnabled() {
   return Boolean(getConnectionString());
 }
 function getPool() {
+  const st = getGlobalPgState();
   const cfg = resolvePgConnectionConfig();
   if (!cfg) {
     throw new Error("PostgreSQL connection URL is not configured.");
   }
+  const pooled = isLikelyPooledConnection(cfg.sourceEnv, cfg.host, cfg.port);
+  const max = resolveConfiguredPoolMax();
   const cacheKey = JSON.stringify({
     h: cfg.host,
     p: cfg.port,
     d: cfg.database,
     u: cfg.user,
     s: cfg.sslMode,
-    ca: cfg.caValidation.fingerprintPrefix || ""
+    ca: cfg.caValidation.fingerprintPrefix || "",
+    m: max,
+    pl: pooled
   });
-  if (!pool || poolKey !== cacheKey) {
-    if (pool) {
-      void pool.end().catch(() => {
+  if (!st.pool || st.poolKey !== cacheKey) {
+    if (st.pool) {
+      void st.pool.end().catch(() => {
       });
     }
-    poolKey = cacheKey;
-    schemaReady = false;
-    if (cfg.ssl && typeof cfg.ssl === "object" && !cfg.hasCustomCa && cfg.provider === "aiven" && !warnedMissingRemoteCa) {
-      warnedMissingRemoteCa = true;
+    st.poolKey = cacheKey;
+    st.schemaReady = false;
+    st.schemaPromise = null;
+    if (cfg.ssl && typeof cfg.ssl === "object" && !cfg.hasCustomCa && cfg.provider === "aiven" && !st.warnedMissingRemoteCa) {
+      st.warnedMissingRemoteCa = true;
       console.warn("[taqvion] Aiven PostgreSQL detected without a valid DATABASE_SSL_CA. Strict TLS verification remains enabled.");
     }
-    const defaultMax = process.env.VERCEL ? 2 : 5;
-    const configuredMax = Number(process.env.PG_POOL_MAX);
-    const max = Number.isFinite(configuredMax) && configuredMax >= 1 && configuredMax <= 20 ? configuredMax : defaultMax;
-    const created = new Pool({
+    const poolConfig = {
       host: cfg.host,
       port: cfg.port,
       user: cfg.user,
@@ -371,17 +418,22 @@ function getPool() {
       ssl: cfg.ssl,
       max,
       min: 0,
-      idleTimeoutMillis: 15e3,
+      idleTimeoutMillis: 1e4,
       connectionTimeoutMillis: 1e4,
-      statement_timeout: 15e3,
+      allowExitOnIdle: true,
       application_name: "taqvion-hms"
-    });
+    };
+    if (!pooled) {
+      poolConfig.statement_timeout = 15e3;
+    }
+    const created = new Pool(poolConfig);
     created.on("error", (err) => {
       console.error("[taqvion] idle PostgreSQL client error:", sanitizeConnectionErrorCode(err));
     });
-    pool = created;
+    st.pool = created;
+    st.poolsCreated += 1;
   }
-  return pool;
+  return st.pool;
 }
 async function checkPgHealth() {
   if (!isPgEnabled()) {
@@ -427,50 +479,62 @@ async function checkPgHealth() {
   }
 }
 async function ensureSchema() {
-  if (schemaReady) return;
+  const st = getGlobalPgState();
+  if (st.schemaReady) return;
+  if (st.schemaPromise) {
+    await st.schemaPromise;
+    return;
+  }
   const p = getPool();
-  metrics.queries += 1;
-  await p.query(`
-    CREATE TABLE IF NOT EXISTS taqvion_hms_kv (
-      key TEXT PRIMARY KEY,
-      value JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
+  st.schemaPromise = (async () => {
+    metrics.queries += 1;
+    await p.query(`
+      CREATE TABLE IF NOT EXISTS taqvion_hms_kv (
+        key TEXT PRIMARY KEY,
+        value JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
 
-    CREATE TABLE IF NOT EXISTS taqvion_hms_meta (
-      id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-      revision BIGINT NOT NULL DEFAULT 1,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      schema_version INT NOT NULL DEFAULT 11,
-      audit_sequence BIGINT NOT NULL DEFAULT 0,
-      meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-      creds_updated_at TIMESTAMPTZ,
-      integrations_updated_at TIMESTAMPTZ,
-      otp_updated_at TIMESTAMPTZ,
-      demo_access_updated_at TIMESTAMPTZ
-    );
+      CREATE TABLE IF NOT EXISTS taqvion_hms_meta (
+        id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+        revision BIGINT NOT NULL DEFAULT 1,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        schema_version INT NOT NULL DEFAULT 11,
+        audit_sequence BIGINT NOT NULL DEFAULT 0,
+        meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        creds_updated_at TIMESTAMPTZ,
+        integrations_updated_at TIMESTAMPTZ,
+        otp_updated_at TIMESTAMPTZ,
+        demo_access_updated_at TIMESTAMPTZ
+      );
 
-    CREATE TABLE IF NOT EXISTS taqvion_hms_records (
-      collection TEXT NOT NULL,
-      id TEXT NOT NULL,
-      tenant_id TEXT,
-      revision BIGINT NOT NULL DEFAULT 1,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      deleted_at TEXT,
-      payload JSONB NOT NULL,
-      PRIMARY KEY (collection, id)
-    );
+      CREATE TABLE IF NOT EXISTS taqvion_hms_records (
+        collection TEXT NOT NULL,
+        id TEXT NOT NULL,
+        tenant_id TEXT,
+        revision BIGINT NOT NULL DEFAULT 1,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        deleted_at TEXT,
+        payload JSONB NOT NULL,
+        PRIMARY KEY (collection, id)
+      );
 
-    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_revision
-      ON taqvion_hms_records (revision);
+      CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_revision
+        ON taqvion_hms_records (revision);
 
-    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_tenant_revision
-      ON taqvion_hms_records (tenant_id, revision);
+      CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_tenant_revision
+        ON taqvion_hms_records (tenant_id, revision);
 
-    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_collection_revision
-      ON taqvion_hms_records (collection, revision);
-  `);
-  schemaReady = true;
+      CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_collection_revision
+        ON taqvion_hms_records (collection, revision);
+    `);
+    st.schemaReady = true;
+  })();
+  try {
+    await st.schemaPromise;
+  } finally {
+    st.schemaPromise = null;
+  }
 }
 function estimateBytes(val) {
   if (val === null || val === void 0) return 0;
@@ -651,16 +715,14 @@ async function loadPgInitialState() {
     const m = metaRes.rows[0];
     metrics.fullLoads += 1;
     metrics.queries += 2;
-    const [recRes, auxRes] = await Promise.all([
-      p.query(
-        `SELECT collection, id, revision, payload
-         FROM taqvion_hms_records
-         ORDER BY collection ASC, revision ASC`
-      ),
-      p.query(
-        `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('creds', 'integrations', 'otp_state', 'demo_access')`
-      )
-    ]);
+    const recRes = await p.query(
+      `SELECT collection, id, revision, payload
+       FROM taqvion_hms_records
+       ORDER BY collection ASC, revision ASC`
+    );
+    const auxRes = await p.query(
+      `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('creds', 'integrations', 'otp_state', 'demo_access')`
+    );
     const { db, recordRevisions: recordRevisions3 } = reconstructDbFromRows(
       Number(m.schema_version) || 11,
       Number(m.audit_sequence) || 0,
@@ -719,6 +781,7 @@ async function loadPgInitialState() {
   const client = await p.connect();
   let metaState;
   const recordRevisions2 = /* @__PURE__ */ new Map();
+  let txFailed = false;
   try {
     await client.query("BEGIN");
     await batchUpsertRecords(client, records, initialRev);
@@ -760,10 +823,12 @@ async function loadPgInitialState() {
       colMap.set(r.id, initialRev);
     }
   } catch (err) {
-    await client.query("ROLLBACK");
+    txFailed = true;
+    await client.query("ROLLBACK").catch(() => {
+    });
     throw err;
   } finally {
-    client.release();
+    client.release(txFailed);
   }
   return {
     mode: "migrated_from_kv",
@@ -783,23 +848,21 @@ async function loadPgChangesSince(sinceRevision) {
   const p = getPool();
   metrics.incrementalLoads += 1;
   metrics.queries += 2;
-  const [metaRes, recRes] = await Promise.all([
-    p.query(
-      `SELECT revision, updated_at::text AS updated_at, audit_sequence, meta_json,
-              creds_updated_at::text AS creds_updated_at,
-              integrations_updated_at::text AS integrations_updated_at,
-              otp_updated_at::text AS otp_updated_at,
-              demo_access_updated_at::text AS demo_access_updated_at
-       FROM taqvion_hms_meta WHERE id = 1`
-    ),
-    p.query(
-      `SELECT collection, id, tenant_id, revision, deleted_at, payload
-       FROM taqvion_hms_records
-       WHERE revision > $1::bigint
-       ORDER BY revision ASC`,
-      [sinceRevision]
-    )
-  ]);
+  const metaRes = await p.query(
+    `SELECT revision, updated_at::text AS updated_at, audit_sequence, meta_json,
+            creds_updated_at::text AS creds_updated_at,
+            integrations_updated_at::text AS integrations_updated_at,
+            otp_updated_at::text AS otp_updated_at,
+            demo_access_updated_at::text AS demo_access_updated_at
+     FROM taqvion_hms_meta WHERE id = 1`
+  );
+  const recRes = await p.query(
+    `SELECT collection, id, tenant_id, revision, deleted_at, payload
+     FROM taqvion_hms_records
+     WHERE revision > $1::bigint
+     ORDER BY revision ASC`,
+    [sinceRevision]
+  );
   if (metaRes.rows.length === 0) return null;
   const m = metaRes.rows[0];
   metrics.bytesReadEstimate += estimateBytes(m.meta_json) + estimateBytes(recRes.rows);
@@ -840,6 +903,7 @@ async function savePgIncremental(params) {
   }
   await ensureSchema();
   const client = await getPool().connect();
+  let txFailed = false;
   try {
     await client.query("BEGIN");
     metrics.queries += 1;
@@ -923,10 +987,12 @@ async function savePgIncremental(params) {
       bytesWritten
     };
   } catch (err) {
-    await client.query("ROLLBACK");
+    txFailed = true;
+    await client.query("ROLLBACK").catch(() => {
+    });
     throw err;
   } finally {
-    client.release();
+    client.release(txFailed);
   }
 }
 async function loadPgBundle() {
@@ -2907,7 +2973,7 @@ function generateSecurePasswordServer(length = 14) {
   const digits = "23456789";
   const symbols = "!@#$%&*?";
   const all = upper + lower + digits + symbols;
-  const pick = (pool2) => pool2[crypto3.randomInt(pool2.length)];
+  const pick = (pool) => pool[crypto3.randomInt(pool.length)];
   const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
   while (chars.length < length) chars.push(pick(all));
   for (let i = chars.length - 1; i > 0; i--) {
@@ -14201,140 +14267,155 @@ function applyMetaObject(m) {
     tombstones: pm.tombstones && typeof pm.tombstones === "object" ? pm.tombstones : {}
   };
 }
+var pgLoadInFlight = null;
 async function ensurePgStateLoaded(forceCheck = true, bypassTtl = false) {
   if (!isPgEnabled()) return;
-  try {
-    ensureDataDirs();
-  } catch {
-  }
-  if (!process.env.JWT_SECRET) {
-    TOKEN_SECRET = await loadOrCreatePgSecret("jwt_secret", TOKEN_SECRET);
-  }
-  if (!pgLoaded || pgForceFullReload) {
-    const initial = await loadPgInitialState();
-    if (initial) {
-      const parsed = initial.db;
-      if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
-        serverDb = parsed;
-        serverCreds = initial.creds || {};
-        if (initial.integrations && typeof initial.integrations === "object") {
-          serverIntegrations = initial.integrations;
-        }
-        applyOtpStateValue(initial.otp_state);
-        applyMetaObject(initial.meta);
-        rebuildDbTracking(serverDb, serverMeta.revision, initial.recordRevisions);
-        pgLastCredsUpdatedAt = initial.metaState.credsUpdatedAt;
-        pgLastIntegrationsUpdatedAt = initial.metaState.integrationsUpdatedAt;
-        pgLastOtpUpdatedAt = initial.metaState.otpUpdatedAt;
-        pgLastDemoAccessUpdatedAt = initial.metaState.demoAccessUpdatedAt;
-        pgForceFullReload = false;
-        pgLoaded = true;
-        pgSnapshotGeneration += 1;
-        pgLastRevisionCheckMs = Date.now();
-        const reconciled = reconcileFounderAccount();
-        if (reconciled) {
-          await flushPgWrites();
-        }
-        return;
-      }
+  if (pgLoadInFlight) {
+    await pgLoadInFlight;
+    if (!forceCheck || !bypassTtl && Date.now() - pgLastRevisionCheckMs < 5e3) {
+      return;
     }
-    serverDb = buildSeedDatabase();
-    serverCreds = {};
-    serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [], tombstones: {} };
-    lastPersistedFingerprints = /* @__PURE__ */ new Map();
-    recordRevisions = /* @__PURE__ */ new Map();
-    syncCredsFromUsers(serverDb.users);
-    reconcileFounderAccount();
-    markPgDirty("db");
-    markPgDirty("creds");
-    markPgDirty("meta");
-    await flushPgWrites();
-    pgForceFullReload = false;
-    pgLoaded = true;
-    pgSnapshotGeneration += 1;
-    pgLastRevisionCheckMs = Date.now();
-    return;
   }
-  if (!forceCheck) return;
-  if (!bypassTtl && Date.now() - pgLastRevisionCheckMs < 1500) {
-    return;
-  }
-  const info = await getPgMetaRevision();
-  pgLastRevisionCheckMs = Date.now();
-  if (!info) return;
-  if (info.revision > serverMeta.revision) {
-    const delta = await loadPgChangesSince(serverMeta.revision);
-    if (delta) {
-      applyMetaObject(delta.meta);
-      serverMeta.revision = delta.revision;
-      serverMeta.updatedAt = delta.updatedAt;
-      if (delta.auditSequence > (serverDb.auditSequence || 0)) {
-        serverDb.auditSequence = delta.auditSequence;
-      }
-      const dbRec = serverDb;
-      for (const row of delta.records) {
-        if (!Array.isArray(dbRec[row.collection])) {
-          dbRec[row.collection] = [];
-        }
-        const arr = dbRec[row.collection];
-        const idx = arr.findIndex((item) => item && item.id === row.id);
-        if (idx >= 0) {
-          arr[idx] = row.payload;
-        } else {
-          arr.push(row.payload);
-        }
-        let revMap = recordRevisions.get(row.collection);
-        if (!revMap) {
-          revMap = /* @__PURE__ */ new Map();
-          recordRevisions.set(row.collection, revMap);
-        }
-        revMap.set(row.id, row.revision);
-        let fpMap = lastPersistedFingerprints.get(row.collection);
-        if (!fpMap) {
-          fpMap = /* @__PURE__ */ new Map();
-          lastPersistedFingerprints.set(row.collection, fpMap);
-        }
-        fpMap.set(row.id, recordFingerprint(row.payload));
-      }
-      for (const [col, idMap] of Object.entries(serverMeta.tombstones || {})) {
-        const arr = dbRec[col];
-        if (!Array.isArray(arr) || !idMap) continue;
-        dbRec[col] = arr.filter((r) => {
-          const id = r && typeof r === "object" ? r.id : void 0;
-          if (typeof id === "string" && idMap[id]) {
-            recordRevisions.get(col)?.delete(id);
-            lastPersistedFingerprints.get(col)?.delete(id);
-            return false;
+  const run = async () => {
+    try {
+      ensureDataDirs();
+    } catch {
+    }
+    if (!process.env.JWT_SECRET) {
+      TOKEN_SECRET = await loadOrCreatePgSecret("jwt_secret", TOKEN_SECRET);
+    }
+    if (!pgLoaded || pgForceFullReload) {
+      const initial = await loadPgInitialState();
+      if (initial) {
+        const parsed = initial.db;
+        if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
+          serverDb = parsed;
+          serverCreds = initial.creds || {};
+          if (initial.integrations && typeof initial.integrations === "object") {
+            serverIntegrations = initial.integrations;
           }
-          return true;
-        });
+          applyOtpStateValue(initial.otp_state);
+          applyMetaObject(initial.meta);
+          rebuildDbTracking(serverDb, serverMeta.revision, initial.recordRevisions);
+          pgLastCredsUpdatedAt = initial.metaState.credsUpdatedAt;
+          pgLastIntegrationsUpdatedAt = initial.metaState.integrationsUpdatedAt;
+          pgLastOtpUpdatedAt = initial.metaState.otpUpdatedAt;
+          pgLastDemoAccessUpdatedAt = initial.metaState.demoAccessUpdatedAt;
+          pgForceFullReload = false;
+          pgLoaded = true;
+          pgSnapshotGeneration += 1;
+          pgLastRevisionCheckMs = Date.now();
+          const reconciled = reconcileFounderAccount();
+          if (reconciled) {
+            await flushPgWrites();
+          }
+          return;
+        }
       }
+      serverDb = buildSeedDatabase();
+      serverCreds = {};
+      serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [], tombstones: {} };
+      lastPersistedFingerprints = /* @__PURE__ */ new Map();
+      recordRevisions = /* @__PURE__ */ new Map();
+      syncCredsFromUsers(serverDb.users);
+      reconcileFounderAccount();
+      markPgDirty("db");
+      markPgDirty("creds");
+      markPgDirty("meta");
+      await flushPgWrites();
+      pgForceFullReload = false;
+      pgLoaded = true;
       pgSnapshotGeneration += 1;
+      pgLastRevisionCheckMs = Date.now();
+      return;
     }
-  }
-  if (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt) {
-    const credsRow = await loadPgAuxKey("creds");
-    if (credsRow && credsRow.value && typeof credsRow.value === "object") {
-      serverCreds = credsRow.value;
+    if (!forceCheck) return;
+    if (!bypassTtl && Date.now() - pgLastRevisionCheckMs < 5e3) {
+      return;
     }
-    pgLastCredsUpdatedAt = info.credsUpdatedAt;
-  }
-  if (info.integrationsUpdatedAt && info.integrationsUpdatedAt !== pgLastIntegrationsUpdatedAt) {
-    const intRow = await loadPgAuxKey("integrations");
-    if (intRow && intRow.value && typeof intRow.value === "object") {
-      serverIntegrations = intRow.value;
+    const info = await getPgMetaRevision();
+    pgLastRevisionCheckMs = Date.now();
+    if (!info) return;
+    if (info.revision > serverMeta.revision) {
+      const delta = await loadPgChangesSince(serverMeta.revision);
+      if (delta) {
+        applyMetaObject(delta.meta);
+        serverMeta.revision = delta.revision;
+        serverMeta.updatedAt = delta.updatedAt;
+        if (delta.auditSequence > (serverDb.auditSequence || 0)) {
+          serverDb.auditSequence = delta.auditSequence;
+        }
+        const dbRec = serverDb;
+        for (const row of delta.records) {
+          if (!Array.isArray(dbRec[row.collection])) {
+            dbRec[row.collection] = [];
+          }
+          const arr = dbRec[row.collection];
+          const idx = arr.findIndex((item) => item && item.id === row.id);
+          if (idx >= 0) {
+            arr[idx] = row.payload;
+          } else {
+            arr.push(row.payload);
+          }
+          let revMap = recordRevisions.get(row.collection);
+          if (!revMap) {
+            revMap = /* @__PURE__ */ new Map();
+            recordRevisions.set(row.collection, revMap);
+          }
+          revMap.set(row.id, row.revision);
+          let fpMap = lastPersistedFingerprints.get(row.collection);
+          if (!fpMap) {
+            fpMap = /* @__PURE__ */ new Map();
+            lastPersistedFingerprints.set(row.collection, fpMap);
+          }
+          fpMap.set(row.id, recordFingerprint(row.payload));
+        }
+        for (const [col, idMap] of Object.entries(serverMeta.tombstones || {})) {
+          const arr = dbRec[col];
+          if (!Array.isArray(arr) || !idMap) continue;
+          dbRec[col] = arr.filter((r) => {
+            const id = r && typeof r === "object" ? r.id : void 0;
+            if (typeof id === "string" && idMap[id]) {
+              recordRevisions.get(col)?.delete(id);
+              lastPersistedFingerprints.get(col)?.delete(id);
+              return false;
+            }
+            return true;
+          });
+        }
+        pgSnapshotGeneration += 1;
+      }
     }
-    pgLastIntegrationsUpdatedAt = info.integrationsUpdatedAt;
-  }
-  if (info.otpUpdatedAt && info.otpUpdatedAt !== pgLastOtpUpdatedAt) {
-    const otpRow = await loadPgAuxKey("otp_state");
-    if (otpRow) {
-      applyOtpStateValue(otpRow.value);
+    if (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt) {
+      const credsRow = await loadPgAuxKey("creds");
+      if (credsRow && credsRow.value && typeof credsRow.value === "object") {
+        serverCreds = credsRow.value;
+      }
+      pgLastCredsUpdatedAt = info.credsUpdatedAt;
     }
-    pgLastOtpUpdatedAt = info.otpUpdatedAt;
-  }
-  if (info.demoAccessUpdatedAt) {
-    pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt;
+    if (info.integrationsUpdatedAt && info.integrationsUpdatedAt !== pgLastIntegrationsUpdatedAt) {
+      const intRow = await loadPgAuxKey("integrations");
+      if (intRow && intRow.value && typeof intRow.value === "object") {
+        serverIntegrations = intRow.value;
+      }
+      pgLastIntegrationsUpdatedAt = info.integrationsUpdatedAt;
+    }
+    if (info.otpUpdatedAt && info.otpUpdatedAt !== pgLastOtpUpdatedAt) {
+      const otpRow = await loadPgAuxKey("otp_state");
+      if (otpRow) {
+        applyOtpStateValue(otpRow.value);
+      }
+      pgLastOtpUpdatedAt = info.otpUpdatedAt;
+    }
+    if (info.demoAccessUpdatedAt) {
+      pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt;
+    }
+  };
+  pgLoadInFlight = run();
+  try {
+    await pgLoadInFlight;
+  } finally {
+    pgLoadInFlight = null;
   }
 }
 function persistServerState(sourceClientId, affectedTenantIds, forceBackup = false) {
@@ -14945,12 +15026,14 @@ async function createApiApp() {
             origJson(body);
           }).catch((err) => {
             const diagnostics = getPgSafeDiagnostics(err);
+            const capacity = isPgCapacityError(err);
             console.error("[taqvion] pg flush error:", diagnostics.errorCode, diagnostics.pgBundleVersion);
             if (!res.headersSent) {
               res.status(503);
+              if (capacity) res.setHeader("Retry-After", "5");
               origJson({
                 code: "DATABASE_UNAVAILABLE",
-                message: "Database write failed. Changes were not saved \u2014 please retry.",
+                message: capacity ? "Database is temporarily at connection capacity. Changes were not saved \u2014 please retry shortly." : "Database write failed. Changes were not saved \u2014 please retry.",
                 diagnostics
               });
             }
@@ -14960,10 +15043,12 @@ async function createApiApp() {
         next();
       } catch (err) {
         const diagnostics = getPgSafeDiagnostics(err);
+        const capacity = isPgCapacityError(err);
         console.error("[taqvion] pg sync error:", diagnostics.errorCode, diagnostics.pgBundleVersion);
+        if (capacity) res.setHeader("Retry-After", "5");
         res.status(503).json({
           code: "DATABASE_UNAVAILABLE",
-          message: "Database temporarily unavailable. Please try again.",
+          message: capacity ? "Database is temporarily at connection capacity. Please retry shortly." : "Database temporarily unavailable. Please try again.",
           diagnostics
         });
       }
@@ -23326,5 +23411,6 @@ async function createApiApp() {
 export {
   PG_BUNDLE_VERSION,
   createApiApp,
-  getPgSafeDiagnostics
+  getPgSafeDiagnostics,
+  isPgCapacityError
 };

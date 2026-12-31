@@ -8,6 +8,7 @@ import {
   getPgMetaRevision,
   getPgMetrics,
   getPgSafeDiagnostics,
+  isPgCapacityError,
   isPgEnabled,
   loadOrCreatePgSecret,
   loadPgAuxKey,
@@ -19,7 +20,7 @@ import {
   type PgRecordDelete,
   type PgRecordUpsert,
 } from './server/pgStore';
-export { getPgSafeDiagnostics, PG_BUNDLE_VERSION };
+export { getPgSafeDiagnostics, isPgCapacityError, PG_BUNDLE_VERSION };
 import {
   checkGeminiHealth,
   isAuthorizedForAiPanel,
@@ -1217,8 +1218,17 @@ function applyMetaObject(m: Record<string, unknown>): void {
   };
 }
 
+let pgLoadInFlight: Promise<void> | null = null;
+
 async function ensurePgStateLoaded(forceCheck = true, bypassTtl = false): Promise<void> {
   if (!isPgEnabled()) return;
+  if (pgLoadInFlight) {
+    await pgLoadInFlight;
+    if (!forceCheck || (!bypassTtl && Date.now() - pgLastRevisionCheckMs < 5000)) {
+      return;
+    }
+  }
+  const run = async (): Promise<void> => {
   try {
     ensureDataDirs();
   } catch {
@@ -1276,7 +1286,7 @@ async function ensurePgStateLoaded(forceCheck = true, bypassTtl = false): Promis
 
   if (!forceCheck) return;
   // Avoid redundant meta checks during rapid parallel bursts on read-only calls (writes pass bypassTtl=true)
-  if (!bypassTtl && Date.now() - pgLastRevisionCheckMs < 1500) {
+  if (!bypassTtl && Date.now() - pgLastRevisionCheckMs < 5000) {
     return;
   }
 
@@ -1361,6 +1371,13 @@ async function ensurePgStateLoaded(forceCheck = true, bypassTtl = false): Promis
   }
   if (info.demoAccessUpdatedAt) {
     pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt;
+  }
+  };
+  pgLoadInFlight = run();
+  try {
+    await pgLoadInFlight;
+  } finally {
+    pgLoadInFlight = null;
   }
 }
 
@@ -2164,12 +2181,16 @@ export async function createApiApp(): Promise<express.Express> {
             })
             .catch((err) => {
               const diagnostics = getPgSafeDiagnostics(err);
+              const capacity = isPgCapacityError(err);
               console.error('[taqvion] pg flush error:', diagnostics.errorCode, diagnostics.pgBundleVersion);
               if (!res.headersSent) {
                 res.status(503);
+                if (capacity) res.setHeader('Retry-After', '5');
                 origJson({
                   code: 'DATABASE_UNAVAILABLE',
-                  message: 'Database write failed. Changes were not saved — please retry.',
+                  message: capacity
+                    ? 'Database is temporarily at connection capacity. Changes were not saved — please retry shortly.'
+                    : 'Database write failed. Changes were not saved — please retry.',
                   diagnostics,
                 });
               }
@@ -2179,10 +2200,14 @@ export async function createApiApp(): Promise<express.Express> {
         next();
       } catch (err) {
         const diagnostics = getPgSafeDiagnostics(err);
+        const capacity = isPgCapacityError(err);
         console.error('[taqvion] pg sync error:', diagnostics.errorCode, diagnostics.pgBundleVersion);
+        if (capacity) res.setHeader('Retry-After', '5');
         res.status(503).json({
           code: 'DATABASE_UNAVAILABLE',
-          message: 'Database temporarily unavailable. Please try again.',
+          message: capacity
+            ? 'Database is temporarily at connection capacity. Please retry shortly.'
+            : 'Database temporarily unavailable. Please try again.',
           diagnostics,
         });
       }

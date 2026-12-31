@@ -89,6 +89,7 @@ export interface PgCaValidationResult {
 export interface PgSafeDiagnostics {
   provider: 'aiven' | 'neon' | 'supabase' | 'rds' | 'render' | 'postgresql' | 'local' | 'unconfigured';
   sourceEnv: string;
+  isPooled: boolean;
   conflictingEnvVars: string[];
   strippedUrlParams: string[];
   caPresent: boolean;
@@ -100,6 +101,11 @@ export interface PgSafeDiagnostics {
   tlsVerificationEnabled: boolean;
   sslMode: 'disable' | 'require' | 'verify-ca' | 'verify-full' | 'none';
   errorCode: string | null;
+  poolMax: number;
+  poolTotalCount: number;
+  poolIdleCount: number;
+  poolWaitingCount: number;
+  poolsCreated: number;
   deploymentVersion: string;
   pgBundleVersion: string;
 }
@@ -163,6 +169,7 @@ export function resetPgMetrics(): void {
 
 function getRawConnectionEntry(env: NodeJS.ProcessEnv = process.env): { url: string; sourceEnv: string } {
   const candidates: [string, string | undefined][] = [
+    ['DATABASE_POOLED_URL', env.DATABASE_POOLED_URL],
     ['DATABASE_URL', env.DATABASE_URL],
     ['POSTGRES_URL', env.POSTGRES_URL],
     ['POSTGRES_PRISMA_URL', env.POSTGRES_PRISMA_URL],
@@ -175,6 +182,24 @@ function getRawConnectionEntry(env: NodeJS.ProcessEnv = process.env): { url: str
   return { url: '', sourceEnv: '' };
 }
 
+function isLikelyPooledConnection(sourceEnv: string, host: string, port: number): boolean {
+  if (sourceEnv === 'DATABASE_POOLED_URL' || sourceEnv === 'POSTGRES_PRISMA_URL') return true;
+  const h = host.toLowerCase();
+  if (h.includes('-pooler.') || h.includes('pgbouncer')) return true;
+  if (port === 6543) return true;
+  return false;
+}
+
+function resolveConfiguredPoolMax(env: NodeJS.ProcessEnv = process.env): number {
+  // Serverless (Vercel): default to 1 connection per warm Lambda so concurrent bursts do not exhaust Aiven's small connection cap.
+  const defaultMax = env.VERCEL ? 1 : 5;
+  const configuredMax = Number(env.PG_POOL_MAX);
+  if (Number.isFinite(configuredMax) && configuredMax >= 1 && configuredMax <= 20) {
+    return Math.floor(configuredMax);
+  }
+  return defaultMax;
+}
+
 function getConnectionString(): string {
   return getRawConnectionEntry().url;
 }
@@ -183,7 +208,19 @@ export function getPgConnectionSource(): string {
   return getRawConnectionEntry().sourceEnv;
 }
 
-export const PG_BUNDLE_VERSION = 'pgstore-tls-strict-v3';
+export const PG_BUNDLE_VERSION = 'pgstore-tls-strict-v4-serverless-pool';
+
+export function isPgCapacityError(err: unknown): boolean {
+  if (!err) return false;
+  const code = sanitizeConnectionErrorCode(err);
+  return (
+    code === '53300' ||
+    code === '53400' ||
+    code === '57P03' ||
+    code === 'CONNECTION_TIMEOUT' ||
+    code === 'ETIMEDOUT'
+  );
+}
 
 function getDeploymentVersion(): string {
   const sha = (process.env.VERCEL_GIT_COMMIT_SHA || '').trim();
@@ -206,10 +243,12 @@ function detectProvider(host: string): PgSafeDiagnostics['provider'] {
 }
 
 function findConflictingEnvVars(selectedEnv: string, selectedHost: string, env: NodeJS.ProcessEnv): string[] {
-  const keys = ['DATABASE_URL', 'POSTGRES_URL', 'POSTGRES_PRISMA_URL', 'NEON_DATABASE_URL'];
+  const keys = ['DATABASE_POOLED_URL', 'DATABASE_URL', 'POSTGRES_URL', 'POSTGRES_PRISMA_URL', 'NEON_DATABASE_URL'];
   const conflicts: string[] = [];
   for (const key of keys) {
     if (key === selectedEnv) continue;
+    // Direct DATABASE_URL alongside DATABASE_POOLED_URL is expected and not a conflict
+    if (selectedEnv === 'DATABASE_POOLED_URL' && key === 'DATABASE_URL') continue;
     const raw = typeof env[key] === 'string' ? env[key]!.trim() : '';
     if (!raw) continue;
     try {
@@ -495,9 +534,11 @@ export function resolvePgConnectionConfig(
 export function getPgSafeDiagnostics(err?: unknown, env: NodeJS.ProcessEnv = process.env): PgSafeDiagnostics {
   const entry = getRawConnectionEntry(env);
   const caCheck = parseAndValidateCaCertificate(env.DATABASE_SSL_CA, env.PGSSLROOTCERT || undefined);
+  const gState = getGlobalPgState();
   const base: PgSafeDiagnostics = {
     provider: 'unconfigured',
     sourceEnv: entry.sourceEnv || 'none',
+    isPooled: false,
     conflictingEnvVars: [],
     strippedUrlParams: [],
     caPresent: caCheck.present,
@@ -509,6 +550,11 @@ export function getPgSafeDiagnostics(err?: unknown, env: NodeJS.ProcessEnv = pro
     tlsVerificationEnabled: false,
     sslMode: 'none',
     errorCode: err ? sanitizeConnectionErrorCode(err) : null,
+    poolMax: resolveConfiguredPoolMax(env),
+    poolTotalCount: gState.pool?.totalCount ?? 0,
+    poolIdleCount: gState.pool?.idleCount ?? 0,
+    poolWaitingCount: gState.pool?.waitingCount ?? 0,
+    poolsCreated: gState.poolsCreated,
     deploymentVersion: getDeploymentVersion(),
     pgBundleVersion: PG_BUNDLE_VERSION,
   };
@@ -521,6 +567,7 @@ export function getPgSafeDiagnostics(err?: unknown, env: NodeJS.ProcessEnv = pro
       ...base,
       provider: cfg.provider,
       sourceEnv: cfg.sourceEnv,
+      isPooled: isLikelyPooledConnection(cfg.sourceEnv, cfg.host, cfg.port),
       conflictingEnvVars: cfg.conflictingEnvVars,
       strippedUrlParams: cfg.strippedUrlParams,
       caPresent: cfg.caValidation.present,
@@ -539,6 +586,7 @@ export function getPgSafeDiagnostics(err?: unknown, env: NodeJS.ProcessEnv = pro
       const parsed = new URL(entry.url);
       const host = parsed.hostname.toLowerCase();
       base.provider = detectProvider(host);
+      base.isPooled = isLikelyPooledConnection(entry.sourceEnv, host, Number(parsed.port) || 5432);
       base.conflictingEnvVars = findConflictingEnvVars(entry.sourceEnv, host, env);
     } catch {
       base.errorCode = base.errorCode || 'INVALID_DATABASE_URL';
@@ -548,20 +596,67 @@ export function getPgSafeDiagnostics(err?: unknown, env: NodeJS.ProcessEnv = pro
   }
 }
 
-let pool: InstanceType<typeof Pool> | null = null;
-let poolKey = '';
-let schemaReady = false;
-let warnedMissingRemoteCa = false;
+interface GlobalPgPoolState {
+  pool: InstanceType<typeof Pool> | null;
+  poolKey: string;
+  schemaReady: boolean;
+  schemaPromise: Promise<void> | null;
+  warnedMissingRemoteCa: boolean;
+  poolsCreated: number;
+}
+
+const GLOBAL_PG_KEY = '__taqvionPgPoolStateV4';
+
+function getGlobalPgState(): GlobalPgPoolState {
+  const g = globalThis as Record<string, unknown>;
+  let state = g[GLOBAL_PG_KEY] as GlobalPgPoolState | undefined;
+  if (!state) {
+    state = {
+      pool: null,
+      poolKey: '',
+      schemaReady: false,
+      schemaPromise: null,
+      warnedMissingRemoteCa: false,
+      poolsCreated: 0,
+    };
+    g[GLOBAL_PG_KEY] = state;
+  }
+  return state;
+}
 
 export function isPgEnabled(): boolean {
   return Boolean(getConnectionString());
 }
 
+export function getPgPoolStats(): {
+  active: boolean;
+  max: number;
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+  poolsCreated: number;
+  schemaReady: boolean;
+} {
+  const st = getGlobalPgState();
+  return {
+    active: Boolean(st.pool),
+    max: resolveConfiguredPoolMax(),
+    totalCount: st.pool?.totalCount ?? 0,
+    idleCount: st.pool?.idleCount ?? 0,
+    waitingCount: st.pool?.waitingCount ?? 0,
+    poolsCreated: st.poolsCreated,
+    schemaReady: st.schemaReady,
+  };
+}
+
 function getPool(): InstanceType<typeof Pool> {
+  const st = getGlobalPgState();
   const cfg = resolvePgConnectionConfig();
   if (!cfg) {
     throw new Error('PostgreSQL connection URL is not configured.');
   }
+  const pooled = isLikelyPooledConnection(cfg.sourceEnv, cfg.host, cfg.port);
+  const max = resolveConfiguredPoolMax();
   const cacheKey = JSON.stringify({
     h: cfg.host,
     p: cfg.port,
@@ -569,26 +664,26 @@ function getPool(): InstanceType<typeof Pool> {
     u: cfg.user,
     s: cfg.sslMode,
     ca: cfg.caValidation.fingerprintPrefix || '',
+    m: max,
+    pl: pooled,
   });
 
-  if (!pool || poolKey !== cacheKey) {
-    if (pool) {
-      void pool.end().catch(() => {});
+  if (!st.pool || st.poolKey !== cacheKey) {
+    if (st.pool) {
+      void st.pool.end().catch(() => {});
     }
-    poolKey = cacheKey;
-    schemaReady = false;
+    st.poolKey = cacheKey;
+    st.schemaReady = false;
+    st.schemaPromise = null;
 
-    if (cfg.ssl && typeof cfg.ssl === 'object' && !cfg.hasCustomCa && cfg.provider === 'aiven' && !warnedMissingRemoteCa) {
-      warnedMissingRemoteCa = true;
+    if (cfg.ssl && typeof cfg.ssl === 'object' && !cfg.hasCustomCa && cfg.provider === 'aiven' && !st.warnedMissingRemoteCa) {
+      st.warnedMissingRemoteCa = true;
       console.warn('[taqvion] Aiven PostgreSQL detected without a valid DATABASE_SSL_CA. Strict TLS verification remains enabled.');
     }
 
-    const defaultMax = process.env.VERCEL ? 2 : 5;
-    const configuredMax = Number(process.env.PG_POOL_MAX);
-    const max = Number.isFinite(configuredMax) && configuredMax >= 1 && configuredMax <= 20 ? configuredMax : defaultMax;
-
     // Pass discrete parsed fields (NO connectionString) so pg-connection-string cannot overwrite `ssl`!
-    const created = new Pool({
+    // Omit startup `statement_timeout` on pooled PgBouncer endpoints for transaction-mode compatibility.
+    const poolConfig: pg.PoolConfig = {
       host: cfg.host,
       port: cfg.port,
       user: cfg.user,
@@ -597,27 +692,34 @@ function getPool(): InstanceType<typeof Pool> {
       ssl: cfg.ssl,
       max,
       min: 0,
-      idleTimeoutMillis: 15_000,
+      idleTimeoutMillis: 10_000,
       connectionTimeoutMillis: 10_000,
-      statement_timeout: 15_000,
+      allowExitOnIdle: true,
       application_name: 'taqvion-hms',
-    });
+    };
+    if (!pooled) {
+      poolConfig.statement_timeout = 15_000;
+    }
 
+    const created = new Pool(poolConfig);
     created.on('error', (err) => {
       console.error('[taqvion] idle PostgreSQL client error:', sanitizeConnectionErrorCode(err));
     });
 
-    pool = created;
+    st.pool = created;
+    st.poolsCreated += 1;
   }
-  return pool;
+  return st.pool;
 }
 
 export async function closePgPool(): Promise<void> {
-  if (pool) {
-    const old = pool;
-    pool = null;
-    poolKey = '';
-    schemaReady = false;
+  const st = getGlobalPgState();
+  if (st.pool) {
+    const old = st.pool;
+    st.pool = null;
+    st.poolKey = '';
+    st.schemaReady = false;
+    st.schemaPromise = null;
     await old.end().catch(() => {});
   }
 }
@@ -677,50 +779,63 @@ export async function checkPgHealth(): Promise<{
 }
 
 async function ensureSchema(): Promise<void> {
-  if (schemaReady) return;
+  const st = getGlobalPgState();
+  if (st.schemaReady) return;
+  if (st.schemaPromise) {
+    await st.schemaPromise;
+    return;
+  }
   const p = getPool();
-  metrics.queries += 1;
-  await p.query(`
-    CREATE TABLE IF NOT EXISTS taqvion_hms_kv (
-      key TEXT PRIMARY KEY,
-      value JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
+  st.schemaPromise = (async () => {
+    metrics.queries += 1;
+    await p.query(`
+      CREATE TABLE IF NOT EXISTS taqvion_hms_kv (
+        key TEXT PRIMARY KEY,
+        value JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
 
-    CREATE TABLE IF NOT EXISTS taqvion_hms_meta (
-      id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-      revision BIGINT NOT NULL DEFAULT 1,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      schema_version INT NOT NULL DEFAULT 11,
-      audit_sequence BIGINT NOT NULL DEFAULT 0,
-      meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-      creds_updated_at TIMESTAMPTZ,
-      integrations_updated_at TIMESTAMPTZ,
-      otp_updated_at TIMESTAMPTZ,
-      demo_access_updated_at TIMESTAMPTZ
-    );
+      CREATE TABLE IF NOT EXISTS taqvion_hms_meta (
+        id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+        revision BIGINT NOT NULL DEFAULT 1,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        schema_version INT NOT NULL DEFAULT 11,
+        audit_sequence BIGINT NOT NULL DEFAULT 0,
+        meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        creds_updated_at TIMESTAMPTZ,
+        integrations_updated_at TIMESTAMPTZ,
+        otp_updated_at TIMESTAMPTZ,
+        demo_access_updated_at TIMESTAMPTZ
+      );
 
-    CREATE TABLE IF NOT EXISTS taqvion_hms_records (
-      collection TEXT NOT NULL,
-      id TEXT NOT NULL,
-      tenant_id TEXT,
-      revision BIGINT NOT NULL DEFAULT 1,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      deleted_at TEXT,
-      payload JSONB NOT NULL,
-      PRIMARY KEY (collection, id)
-    );
+      CREATE TABLE IF NOT EXISTS taqvion_hms_records (
+        collection TEXT NOT NULL,
+        id TEXT NOT NULL,
+        tenant_id TEXT,
+        revision BIGINT NOT NULL DEFAULT 1,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        deleted_at TEXT,
+        payload JSONB NOT NULL,
+        PRIMARY KEY (collection, id)
+      );
 
-    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_revision
-      ON taqvion_hms_records (revision);
+      CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_revision
+        ON taqvion_hms_records (revision);
 
-    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_tenant_revision
-      ON taqvion_hms_records (tenant_id, revision);
+      CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_tenant_revision
+        ON taqvion_hms_records (tenant_id, revision);
 
-    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_collection_revision
-      ON taqvion_hms_records (collection, revision);
-  `);
-  schemaReady = true;
+      CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_collection_revision
+        ON taqvion_hms_records (collection, revision);
+    `);
+    st.schemaReady = true;
+  })();
+  try {
+    await st.schemaPromise;
+  } finally {
+    // Always clear in-flight promise so a failed attempt is never permanently cached
+    st.schemaPromise = null;
+  }
 }
 
 function estimateBytes(val: unknown): number {
@@ -965,16 +1080,15 @@ export async function loadPgInitialState(): Promise<PgInitialState | null> {
     const m = metaRes.rows[0];
     metrics.fullLoads += 1;
     metrics.queries += 2;
-    const [recRes, auxRes] = await Promise.all([
-      p.query<{ collection: string; id: string; revision: string | number; payload: Record<string, unknown> }>(
-        `SELECT collection, id, revision, payload
-         FROM taqvion_hms_records
-         ORDER BY collection ASC, revision ASC`
-      ),
-      p.query<{ key: string; value: unknown }>(
-        `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('creds', 'integrations', 'otp_state', 'demo_access')`
-      ),
-    ]);
+    // Sequential queries use strictly 1 pooled connection instead of fanning out 2 concurrent TLS connections
+    const recRes = await p.query<{ collection: string; id: string; revision: string | number; payload: Record<string, unknown> }>(
+      `SELECT collection, id, revision, payload
+       FROM taqvion_hms_records
+       ORDER BY collection ASC, revision ASC`
+    );
+    const auxRes = await p.query<{ key: string; value: unknown }>(
+      `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('creds', 'integrations', 'otp_state', 'demo_access')`
+    );
 
     const { db, recordRevisions } = reconstructDbFromRows(
       Number(m.schema_version) || 11,
@@ -1040,6 +1154,7 @@ export async function loadPgInitialState(): Promise<PgInitialState | null> {
   const client = await p.connect();
   let metaState: PgMetaState;
   const recordRevisions = new Map<string, Map<string, number>>();
+  let txFailed = false;
   try {
     await client.query('BEGIN');
     await batchUpsertRecords(client, records, initialRev);
@@ -1087,10 +1202,11 @@ export async function loadPgInitialState(): Promise<PgInitialState | null> {
       colMap.set(r.id, initialRev);
     }
   } catch (err) {
-    await client.query('ROLLBACK');
+    txFailed = true;
+    await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(txFailed);
   }
 
   return {
@@ -1116,39 +1232,38 @@ export async function loadPgChangesSince(sinceRevision: number): Promise<PgDelta
   metrics.incrementalLoads += 1;
   metrics.queries += 2;
 
-  const [metaRes, recRes] = await Promise.all([
-    p.query<{
-      revision: string | number;
-      updated_at: string;
-      audit_sequence: string | number;
-      meta_json: Record<string, unknown>;
-      creds_updated_at: string | null;
-      integrations_updated_at: string | null;
-      otp_updated_at: string | null;
-      demo_access_updated_at: string | null;
-    }>(
-      `SELECT revision, updated_at::text AS updated_at, audit_sequence, meta_json,
-              creds_updated_at::text AS creds_updated_at,
-              integrations_updated_at::text AS integrations_updated_at,
-              otp_updated_at::text AS otp_updated_at,
-              demo_access_updated_at::text AS demo_access_updated_at
-       FROM taqvion_hms_meta WHERE id = 1`
-    ),
-    p.query<{
-      collection: string;
-      id: string;
-      tenant_id: string | null;
-      revision: string | number;
-      deleted_at: string | null;
-      payload: Record<string, unknown>;
-    }>(
-      `SELECT collection, id, tenant_id, revision, deleted_at, payload
-       FROM taqvion_hms_records
-       WHERE revision > $1::bigint
-       ORDER BY revision ASC`,
-      [sinceRevision]
-    ),
-  ]);
+  // Sequential queries use strictly 1 pooled connection instead of fanning out 2 concurrent connections
+  const metaRes = await p.query<{
+    revision: string | number;
+    updated_at: string;
+    audit_sequence: string | number;
+    meta_json: Record<string, unknown>;
+    creds_updated_at: string | null;
+    integrations_updated_at: string | null;
+    otp_updated_at: string | null;
+    demo_access_updated_at: string | null;
+  }>(
+    `SELECT revision, updated_at::text AS updated_at, audit_sequence, meta_json,
+            creds_updated_at::text AS creds_updated_at,
+            integrations_updated_at::text AS integrations_updated_at,
+            otp_updated_at::text AS otp_updated_at,
+            demo_access_updated_at::text AS demo_access_updated_at
+     FROM taqvion_hms_meta WHERE id = 1`
+  );
+  const recRes = await p.query<{
+    collection: string;
+    id: string;
+    tenant_id: string | null;
+    revision: string | number;
+    deleted_at: string | null;
+    payload: Record<string, unknown>;
+  }>(
+    `SELECT collection, id, tenant_id, revision, deleted_at, payload
+     FROM taqvion_hms_records
+     WHERE revision > $1::bigint
+     ORDER BY revision ASC`,
+    [sinceRevision]
+  );
 
   if (metaRes.rows.length === 0) return null;
   const m = metaRes.rows[0];
@@ -1220,6 +1335,7 @@ export async function savePgIncremental(params: {
   }
   await ensureSchema();
   const client = await getPool().connect();
+  let txFailed = false;
   try {
     await client.query('BEGIN');
 
@@ -1315,10 +1431,11 @@ export async function savePgIncremental(params: {
       bytesWritten,
     };
   } catch (err) {
-    await client.query('ROLLBACK');
+    txFailed = true;
+    await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(txFailed);
   }
 }
 
@@ -1387,6 +1504,7 @@ export async function savePgEntries(
   if (!isPgEnabled() || entries.length === 0) return;
   await ensureSchema();
   const client = await getPool().connect();
+  let txFailed = false;
   try {
     await client.query('BEGIN');
     for (const entry of entries) {
@@ -1403,10 +1521,11 @@ export async function savePgEntries(
     }
     await client.query('COMMIT');
   } catch (err) {
-    await client.query('ROLLBACK');
+    txFailed = true;
+    await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
-    client.release();
+    client.release(txFailed);
   }
 }
 

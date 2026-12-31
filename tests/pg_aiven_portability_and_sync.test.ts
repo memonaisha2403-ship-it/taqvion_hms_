@@ -10,7 +10,9 @@ import {
   extractArrayRecordsForPg,
   getPgCollectionCounts,
   getPgMetrics,
+  getPgPoolStats,
   getPgSafeDiagnostics,
+  isPgCapacityError,
   isPgEnabled,
   loadPgChangesSince,
   loadPgInitialState,
@@ -428,3 +430,54 @@ test(
     }
   }
 );
+
+test('serverless pool reuse, Vercel max=1, DATABASE_POOLED_URL priority, and SQLSTATE 53300 classification', async () => {
+  const err53300 = Object.assign(new Error('sorry, too many clients already'), { code: '53300' });
+  const err57P03 = Object.assign(new Error('the database system is starting up'), { code: '57P03' });
+  const errAuth = Object.assign(new Error('password authentication failed'), { code: '28P01' });
+
+  assert.equal(isPgCapacityError(err53300), true);
+  assert.equal(isPgCapacityError(err57P03), true);
+  assert.equal(isPgCapacityError(new Error('Connection terminated due to connection timeout')), true);
+  assert.equal(isPgCapacityError(errAuth), false);
+
+  // DATABASE_POOLED_URL takes priority and direct DATABASE_URL alongside it is NOT flagged as conflicting
+  const pooledEnv: NodeJS.ProcessEnv = {
+    VERCEL: '1',
+    DATABASE_POOLED_URL: 'postgres://avnadmin:secret@pooler-demo.aivencloud.com:25061/defaultdb?sslmode=require',
+    DATABASE_URL: 'postgres://avnadmin:secret@direct-demo.aivencloud.com:12345/defaultdb?sslmode=require',
+  };
+  const pooledDiag = getPgSafeDiagnostics(err53300, pooledEnv);
+  assert.equal(pooledDiag.sourceEnv, 'DATABASE_POOLED_URL');
+  assert.equal(pooledDiag.isPooled, true);
+  assert.equal(pooledDiag.poolMax, 1);
+  assert.equal(pooledDiag.errorCode, '53300');
+  assert.deepEqual(pooledDiag.conflictingEnvVars, []);
+  assert.equal(pooledDiag.pgBundleVersion, PG_BUNDLE_VERSION);
+
+  // Concurrent calls on unreachable DB reuse strictly ONE globalThis pool (no pool-per-request storm)
+  const prevUrl = process.env.DATABASE_URL;
+  const prevSsl = process.env.DATABASE_SSL;
+  const prevVercel = process.env.VERCEL;
+  process.env.DATABASE_URL = 'postgres://invalid:invalid@127.0.0.1:1/nonexistent?sslmode=disable';
+  process.env.DATABASE_SSL = 'false';
+  process.env.VERCEL = '1';
+  try {
+    await closePgPool();
+    const before = getPgPoolStats().poolsCreated;
+    const results = await Promise.all([checkPgHealth(), checkPgHealth(), checkPgHealth(), checkPgHealth()]);
+    const after = getPgPoolStats();
+    assert.ok(results.every((r) => r.ok === false));
+    assert.equal(after.poolsCreated - before, 1, 'Concurrent requests must reuse a single global pool');
+    assert.equal(after.max, 1, 'Vercel serverless default pool max must be 1');
+    assert.equal(after.waitingCount, 0, 'No leaked waiting clients after failed checks');
+  } finally {
+    await closePgPool();
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    else delete process.env.DATABASE_URL;
+    if (prevSsl !== undefined) process.env.DATABASE_SSL = prevSsl;
+    else delete process.env.DATABASE_SSL;
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+  }
+});
