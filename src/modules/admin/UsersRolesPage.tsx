@@ -228,6 +228,9 @@ export function UsersRolesPage() {
         editAllowedBranchIds
       );
       setTick((x) => x + 1);
+      void flushSyncNow().then((ok) => {
+        if (!ok) void syncLocalChangesToServerNow();
+      });
       pushToast({ variant: 'success', title: `Updated roles & branches for ${managedRow.user.fullName}` });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Update failed', message: err instanceof Error ? err.message : '' });
@@ -240,6 +243,9 @@ export function UsersRolesPage() {
       api.admin.revokeMembership(session, managedRow.user.id, revokeReason);
       setManageUserId(null);
       setTick((x) => x + 1);
+      void flushSyncNow().then((ok) => {
+        if (!ok) void syncLocalChangesToServerNow();
+      });
       pushToast({ variant: 'success', title: `Revoked hospital access for ${managedRow.user.fullName}` });
     } catch (err) {
       pushToast({ variant: 'error', title: 'Revoke failed', message: err instanceof Error ? err.message : '' });
@@ -384,6 +390,9 @@ export function UsersRolesPage() {
                   const nextActive = !(r.membership!.status !== 'inactive' && r.membership!.isActive);
                   api.admin.setMembershipStatus(session, r.user.id, nextActive);
                   setTick((x) => x + 1);
+                  void flushSyncNow().then((ok) => {
+                    if (!ok) void syncLocalChangesToServerNow();
+                  });
                 }}
               >
                 {r.membership.isActive && r.membership.status !== 'inactive' ? 'Deactivate' : 'Activate'}

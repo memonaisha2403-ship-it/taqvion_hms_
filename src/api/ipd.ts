@@ -47,14 +47,14 @@ export const ipdApi = {
   listStaffRoster(session: SessionContext) {
     const db = getDb();
     requirePermission(db, session, 'ipd.view', 'ipd');
-    const memberships = db.memberships.filter((m) => m.tenantId === session.tenantId && m.deletedAt === null);
-    const roles = db.roles.filter((r) => r.tenantId === session.tenantId && r.deletedAt === null);
-    return filterTenantRecords(session, db.users)
+    const memberships = (db.memberships || []).filter((m) => m.tenantId === session.tenantId && m.deletedAt === null);
+    const roles = (db.roles || []).filter((r) => r.tenantId === session.tenantId && r.deletedAt === null);
+    return filterTenantRecords(session, db.users || [])
       .filter((u) => u.isActive)
       .map((u) => {
         const userMems = memberships.filter((m) => m.userId === u.id);
         const roleCodes = userMems
-          .flatMap((m) => m.roleIds)
+          .flatMap((m) => m.roleIds || [])
           .map((rid) => roles.find((r) => r.id === rid)?.code ?? '')
           .filter(Boolean);
         return {
@@ -70,61 +70,61 @@ export const ipdApi = {
     const db = getDb();
     requirePermission(db, session, 'ipd.view', 'ipd');
     const hosp =
-      db.hospitals.find((h) => h.tenantId === session.tenantId && (hospitalId ? h.id === hospitalId : true) && h.deletedAt === null) ??
-      db.hospitals.find((h) => h.tenantId === session.tenantId && h.deletedAt === null);
+      (db.hospitals || []).find((h) => h.tenantId === session.tenantId && (hospitalId ? h.id === hospitalId : true) && h.deletedAt === null) ??
+      (db.hospitals || []).find((h) => h.tenantId === session.tenantId && h.deletedAt === null);
     return hosp?.letterhead;
   },
 
   listAdmissions(session: SessionContext, statusFilter?: IpdAdmissionStatus | 'active'): IpdAdmission[] {
     const db = getDb();
     requirePermission(db, session, 'ipd.view', 'ipd');
-    return filterTenantRecords(session, db.ipdAdmissions)
+    return filterTenantRecords(session, db.ipdAdmissions || [])
       .filter((a) => {
         if (!statusFilter) return true;
         if (statusFilter === 'active') return a.status !== 'discharged';
         return a.status === statusFilter;
       })
-      .sort((a, b) => b.admittedAt.localeCompare(a.admittedAt));
+      .sort((a, b) => (b.admittedAt || '').localeCompare(a.admittedAt || ''));
   },
 
   getAdmissionDetail(session: SessionContext, admissionId: string) {
     const db = getDb();
     requirePermission(db, session, 'ipd.view', 'ipd');
-    const admission = db.ipdAdmissions.find((a) => a.id === admissionId && a.deletedAt === null);
+    const admission = (db.ipdAdmissions || []).find((a) => a.id === admissionId && a.deletedAt === null);
     if (!admission) throw new NotFoundError('IPD admission not found.');
     assertTenantScope(db, session, admission.tenantId, 'ipd', admissionId);
 
-    const bed = db.beds.find((b) => b.id === admission.bedId);
+    const bed = (db.beds || []).find((b) => b.id === admission.bedId);
     const canSeeClinical = hasPermission(session, 'clinical_notes.view') || hasPermission(session, 'ipd.sign');
     const roundNotes = canSeeClinical
-      ? db.ipdRoundNotes.filter((r) => r.admissionId === admissionId && r.deletedAt === null)
+      ? (db.ipdRoundNotes || []).filter((r) => r.admissionId === admissionId && r.deletedAt === null)
       : [];
     const carePlans = canSeeClinical
-      ? db.nursingCarePlans.filter((c) => c.admissionId === admissionId && c.deletedAt === null)
+      ? (db.nursingCarePlans || []).filter((c) => c.admissionId === admissionId && c.deletedAt === null)
       : [];
-    const vitalsIo = db.ipdVitalsIo
+    const vitalsIo = (db.ipdVitalsIo || [])
       .filter((v) => v.admissionId === admissionId && v.deletedAt === null)
-      .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
-    const marSchedules = db.marSchedules.filter((m) => m.admissionId === admissionId && m.deletedAt === null);
-    const marRecords = db.marAdminRecords
+      .sort((a, b) => (b.recordedAt || '').localeCompare(a.recordedAt || ''));
+    const marSchedules = (db.marSchedules || []).filter((m) => m.admissionId === admissionId && m.deletedAt === null);
+    const marRecords = (db.marAdminRecords || [])
       .filter((m) => m.admissionId === admissionId && m.deletedAt === null)
-      .sort((a, b) => b.administeredAt.localeCompare(a.administeredAt));
-    const riskAssessments = db.nursingRiskAssessments
+      .sort((a, b) => (b.administeredAt || '').localeCompare(a.administeredAt || ''));
+    const riskAssessments = (db.nursingRiskAssessments || [])
       .filter((r) => r.admissionId === admissionId && r.deletedAt === null)
-      .sort((a, b) => b.assessedAt.localeCompare(a.assessedAt));
-    const sbarHandovers = db.sbarHandovers
+      .sort((a, b) => (b.assessedAt || '').localeCompare(a.assessedAt || ''));
+    const sbarHandovers = (db.sbarHandovers || [])
       .filter((s) => s.admissionId === admissionId && s.deletedAt === null)
-      .sort((a, b) => b.handedOverAt.localeCompare(a.handedOverAt));
-    const clearances = db.dischargeClearances.filter((c) => c.admissionId === admissionId && c.deletedAt === null);
-    const summary = db.dischargeSummaries.find((s) => s.admissionId === admissionId && s.deletedAt === null) ?? null;
-    const charges = db.charges.filter(
+      .sort((a, b) => (b.handedOverAt || '').localeCompare(a.handedOverAt || ''));
+    const clearances = (db.dischargeClearances || []).filter((c) => c.admissionId === admissionId && c.deletedAt === null);
+    const summary = (db.dischargeSummaries || []).find((s) => s.admissionId === admissionId && s.deletedAt === null) ?? null;
+    const charges = (db.charges || []).filter(
       (c) =>
         c.tenantId === session.tenantId &&
         c.patientId === admission.patientId &&
-        c.sourceRef.includes(admission.ipdNumber) &&
+        (c.sourceRef || '').includes(admission.ipdNumber) &&
         c.deletedAt === null
     );
-    const orders = db.clinicalOrders.filter((o) => o.encounterId === admission.id && o.deletedAt === null);
+    const orders = (db.clinicalOrders || []).filter((o) => o.encounterId === admission.id && o.deletedAt === null);
 
     return {
       admission,
@@ -147,10 +147,10 @@ export const ipdApi = {
     const db = getDb();
     requirePermission(db, session, 'beds.view', 'beds');
     const targetBranch = branchId || session.branchId;
-    const beds = filterTenantRecords(session, db.beds).filter((b) =>
+    const beds = filterTenantRecords(session, db.beds || []).filter((b) =>
       targetBranch ? b.branchId === targetBranch : true
     );
-    const activeAdmissions = filterTenantRecords(session, db.ipdAdmissions).filter((a) => a.status !== 'discharged');
+    const activeAdmissions = filterTenantRecords(session, db.ipdAdmissions || []).filter((a) => a.status !== 'discharged');
 
     const enrichedBeds = beds.map((bed) => ({
       bed,
@@ -174,12 +174,14 @@ export const ipdApi = {
         blocked: 0,
       };
       entry.total += 1;
-      entry[b.status] += 1;
+      if (typeof entry[b.status] === 'number') {
+        entry[b.status] += 1;
+      }
       wardMap.set(b.wardName, entry);
     }
 
-    const transfers = filterTenantRecords(session, db.bedTransfers).sort((a, b) =>
-      b.requestedAt.localeCompare(a.requestedAt)
+    const transfers = filterTenantRecords(session, db.bedTransfers || []).sort((a, b) =>
+      (b.requestedAt || '').localeCompare(a.requestedAt || '')
     );
 
     return {

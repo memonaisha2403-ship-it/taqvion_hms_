@@ -85,11 +85,25 @@ export const nursingApi = {
     // Real nursing staff roster from users/memberships + HR records
     const tenantRoles = (db.roles || []).filter((r) => r.tenantId === session.tenantId && r.deletedAt === null);
     const nurseRoleIds = new Set(tenantRoles.filter((r) => r.code === 'nurse').map((r) => r.id));
-    const tenantMems = (db.memberships || []).filter(
-      (m) => m.tenantId === session.tenantId && m.deletedAt === null && m.isActive && m.status !== 'revoked'
-    );
+    const tenantMems = (db.memberships || []).filter((m) => {
+      if (m.tenantId !== session.tenantId || m.deletedAt !== null || !m.isActive || m.status === 'revoked') {
+        return false;
+      }
+      if (session.hospitalId && m.hospitalId && m.hospitalId !== session.hospitalId) {
+        return false;
+      }
+      if (
+        session.branchId &&
+        Array.isArray(m.allowedBranchIds) &&
+        m.allowedBranchIds.length > 0 &&
+        !m.allowedBranchIds.includes(session.branchId)
+      ) {
+        return false;
+      }
+      return true;
+    });
     const nurseUserIds = new Set(
-      tenantMems.filter((m) => m.roleIds.some((rid) => nurseRoleIds.has(rid))).map((m) => m.userId)
+      tenantMems.filter((m) => (m.roleIds || []).some((rid) => nurseRoleIds.has(rid))).map((m) => m.userId)
     );
     const nurseUsers = (db.users || []).filter(
       (u) => u.deletedAt === null && u.isActive && nurseUserIds.has(u.id)

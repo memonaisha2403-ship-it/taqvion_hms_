@@ -1,4 +1,4 @@
-import { NotFoundError, ValidationError } from '../types/common';
+import { ForbiddenError, NotFoundError, ValidationError } from '../types/common';
 import type { SessionContext } from '../types/auth';
 import type { Appointment, AppointmentStatus, QueuePriority, QueueToken } from '../types/opd';
 import type { DoctorAvailabilityState } from '../types/integrations';
@@ -171,18 +171,59 @@ export const waitingRoomApi = {
     ensureRoomPermission(db, session);
     const targetDate = date || new Date().toISOString().slice(0, 10);
 
-    const appointments = filterTenantRecords(session, db.appointments).filter(
-      (a) => a.appointmentDate === targetDate
+    const branchToHospital = new Map<string, string>();
+    for (const b of db.branches || []) {
+      if (b.tenantId === session.tenantId && b.deletedAt === null && b.hospitalId) {
+        branchToHospital.set(b.id, b.hospitalId);
+      }
+    }
+    const inSessionHospital = (rec: { hospitalId?: string; branchId?: string }) => {
+      if (!session.hospitalId) return true;
+      const resolved = rec.hospitalId || (rec.branchId ? branchToHospital.get(rec.branchId) : undefined);
+      return !resolved || resolved === session.hospitalId;
+    };
+    const isDoctorScoped =
+      session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident';
+    const myDoctorIds = new Set<string>([session.userId]);
+    if (isDoctorScoped) {
+      for (const emp of db.hrEmployees || []) {
+        if (emp.tenantId !== session.tenantId || emp.deletedAt !== null) continue;
+        if (emp.linkedUserId === session.userId) myDoctorIds.add(emp.id);
+        else if (emp.id === session.userId && emp.linkedUserId) myDoctorIds.add(emp.linkedUserId);
+      }
+    }
+
+    const appointments = filterTenantRecords(session, db.appointments || []).filter(
+      (a) =>
+        a.appointmentDate === targetDate &&
+        inSessionHospital(a) &&
+        (!isDoctorScoped || myDoctorIds.has(a.doctorId))
     );
-    const tokens = filterTenantRecords(session, db.queueTokens).filter(
-      (q) => q.queueDate === targetDate
+    const tokens = filterTenantRecords(session, db.queueTokens || []).filter(
+      (q) =>
+        q.queueDate === targetDate &&
+        inSessionHospital(q) &&
+        (!isDoctorScoped || myDoctorIds.has(q.doctorId))
     );
-    const teleSessions = filterTenantRecords(session, db.teleconsultSessions).filter(
-      (t) => t.scheduledDate === targetDate
+    const teleSessions = filterTenantRecords(session, db.teleconsultSessions || []).filter(
+      (t) =>
+        t.scheduledDate === targetDate &&
+        inSessionHospital(t) &&
+        (!isDoctorScoped || myDoctorIds.has(t.doctorId))
     );
-    const schedules = filterTenantRecords(session, db.doctorSchedules).filter((s) => s.isActive);
-    const teleSchedules = filterTenantRecords(session, db.teleconsultSchedules).filter((s) => s.isActive);
-    const patientsMap = new Map(filterTenantRecords(session, db.patients).map((p) => [p.id, p]));
+    const schedules = filterTenantRecords(session, db.doctorSchedules || []).filter(
+      (s) =>
+        s.isActive &&
+        inSessionHospital(s) &&
+        (!isDoctorScoped || myDoctorIds.has(s.doctorId))
+    );
+    const teleSchedules = filterTenantRecords(session, db.teleconsultSchedules || []).filter(
+      (s) =>
+        s.isActive &&
+        inSessionHospital(s) &&
+        (!isDoctorScoped || myDoctorIds.has(s.doctorId))
+    );
+    const patientsMap = new Map(filterTenantRecords(session, db.patients || []).map((p) => [p.id, p]));
     const availMap = new Map(
       (db.doctorAvailability ?? [])
         .filter((d) => d.tenantId === session.tenantId)
@@ -349,19 +390,23 @@ export const waitingRoomApi = {
       });
     }
 
-    // Patient portal users see only their own family entries
+    // Patient portal users see only their own family entries (normalized last-10-digit mobile match)
+    const last10 = (v?: string) => (v || '').replace(/\D+/g, '').slice(-10);
     const visibleEntries =
       session.activeRoleCode === 'patient_portal'
         ? (() => {
-            const user = db.users.find((u) => u.id === session.userId && u.deletedAt === null);
+            const user = (db.users || []).find((u) => u.id === session.userId && u.deletedAt === null);
+            const userMobile10 = last10(user?.mobile);
+            const userEmail = (user?.email || '').trim().toLowerCase();
             const myIds = new Set(
-              db.patients
-                .filter(
-                  (p) =>
-                    p.tenantId === session.tenantId &&
-                    p.deletedAt === null &&
-                    (user ? p.mobile === user.mobile || p.email === user.email : p.id === session.userId)
-                )
+              (db.patients || [])
+                .filter((p) => {
+                  if (p.tenantId !== session.tenantId || p.deletedAt !== null) return false;
+                  if (p.id === session.userId) return true;
+                  if (userMobile10 && last10(p.mobile) === userMobile10) return true;
+                  if (userEmail && (p.email || '').trim().toLowerCase() === userEmail) return true;
+                  return false;
+                })
                 .map((p) => p.id)
             );
             return entries.filter((e) => myIds.has(e.patientId));
@@ -420,11 +465,28 @@ export const waitingRoomApi = {
     if (!patient) throw new NotFoundError('Patient not found.');
     assertTenantScope(db, session, patient.tenantId, 'patients', patient.id);
 
-    const doctor = db.users.find((u) => u.id === input.doctorId && u.deletedAt === null);
-    if (!doctor) throw new NotFoundError('Doctor not found.');
+    const doctor = (db.users || []).find((u) => u.id === input.doctorId && u.deletedAt === null && u.isActive);
+    if (!doctor) throw new NotFoundError('Active doctor not found.');
+    const belongsToTenant =
+      doctor.tenantId === session.tenantId ||
+      (db.memberships || []).some(
+        (m) =>
+          m.userId === doctor.id &&
+          m.tenantId === session.tenantId &&
+          m.deletedAt === null &&
+          m.isActive &&
+          m.status !== 'revoked'
+      );
+    if (!belongsToTenant) {
+      throw new ForbiddenError('Selected doctor does not belong to this hospital.');
+    }
 
-    const sch = db.doctorSchedules.find(
-      (s) => s.tenantId === session.tenantId && s.doctorId === input.doctorId && s.deletedAt === null
+    const sch = (db.doctorSchedules || []).find(
+      (s) =>
+        s.tenantId === session.tenantId &&
+        s.doctorId === input.doctorId &&
+        s.deletedAt === null &&
+        (!session.hospitalId || !s.hospitalId || s.hospitalId === session.hospitalId)
     );
     const ts = nowISO();
     const queueDate = input.appointmentDate || ts.slice(0, 10);
@@ -546,9 +608,23 @@ export const waitingRoomApi = {
     if (!hasPermission(session, 'appointments.update') && !hasPermission(session, 'clinical_notes.create')) {
       requirePermission(db, session, 'appointments.update', 'appointments');
     }
-    const apt = db.appointments.find((a) => a.id === appointmentId && a.deletedAt === null);
+    const apt = (db.appointments || []).find((a) => a.id === appointmentId && a.deletedAt === null);
     if (!apt) throw new NotFoundError('Appointment not found.');
     assertTenantScope(db, session, apt.tenantId, 'appointments', apt.id);
+    if (session.hospitalId && apt.hospitalId && apt.hospitalId !== session.hospitalId) {
+      throw new ForbiddenError('Appointment belongs to a different hospital.');
+    }
+    if (session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident') {
+      const myIds = new Set<string>([session.userId]);
+      for (const emp of db.hrEmployees || []) {
+        if (emp.tenantId !== session.tenantId || emp.deletedAt !== null) continue;
+        if (emp.linkedUserId === session.userId) myIds.add(emp.id);
+        else if (emp.id === session.userId && emp.linkedUserId) myIds.add(emp.linkedUserId);
+      }
+      if (!myIds.has(apt.doctorId)) {
+        throw new ForbiddenError('Only the assigned doctor may update this patient queue status.');
+      }
+    }
 
     const statusMap: Record<WaitingRoomDisplayStatus, AppointmentStatus> = {
       waiting: 'booked',

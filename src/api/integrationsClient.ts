@@ -757,6 +757,7 @@ export const integrationsClient = {
       teleconsultId?: string;
       patientName: string;
       patientPhone?: string;
+      doctorId?: string;
       doctorName: string;
       doctorPhone?: string;
       appointmentDate: string;
@@ -769,7 +770,12 @@ export const integrationsClient = {
     if (!getAuthToken()) return { logs: [] };
     try {
       const db = getDb();
-      const hosp = db.hospitals.find((h) => h.id === payload.hospitalId);
+      const hosp = (db.hospitals || []).find((h) => h.id === payload.hospitalId);
+      const resolvedDoctorPhone =
+        payload.doctorPhone ||
+        (payload.doctorId
+          ? (db.users || []).find((u) => u.id === payload.doctorId && u.deletedAt === null)?.mobile
+          : undefined);
       const vars: Record<string, string> = {
         hospitalName: hosp?.name ?? 'Hospital',
         hospitalPhone: hosp?.phone ?? '',
@@ -798,7 +804,7 @@ export const integrationsClient = {
           }).catch(() => undefined)
         );
       }
-      if (payload.notifyDoctor && payload.doctorPhone) {
+      if (payload.notifyDoctor && resolvedDoctorPhone) {
         tasks.push(
           this.sendWhatsAppNotification({
             hospitalId: payload.hospitalId,
@@ -806,7 +812,7 @@ export const integrationsClient = {
             templateKey: payload.templateKey,
             recipientRole: 'doctor',
             recipientName: payload.doctorName,
-            recipientPhone: payload.doctorPhone,
+            recipientPhone: resolvedDoctorPhone,
             appointmentId: payload.appointmentId,
             teleconsultId: payload.teleconsultId,
             variables: vars,

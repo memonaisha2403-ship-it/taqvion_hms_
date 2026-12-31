@@ -469,7 +469,7 @@ export function PublicBookingPage() {
                     ) : (
                       filteredDoctors.map((d) => (
                         <option key={d.doctorId} value={d.doctorId}>
-                          {d.fullName} — {d.departmentName}
+                          {d.fullName} (#{d.doctorId.slice(-4)}) — {d.departmentName}
                         </option>
                       ))
                     )}

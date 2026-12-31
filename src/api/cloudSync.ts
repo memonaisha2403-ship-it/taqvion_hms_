@@ -704,7 +704,7 @@ async function flushMutationQueue(): Promise<void> {
       clearPendingTombstones(queuedTombstones);
       emitStatus({
         state: 'idle',
-        lastError: null,
+        lastError: 'Queued local change was rejected by server permissions (403). Please refresh to reload authorized data.',
       });
       return;
     }
@@ -1009,7 +1009,11 @@ export function stopAuthenticatedCloudSync(): void {
   disconnectEventStream();
   stopPolling();
   clearRetryTimer();
-  emitStatus({ state: loadOfflineQueue().length > 0 ? 'pending' : 'idle', lastError: null });
+  emitStatus({
+    revision: 0,
+    state: loadOfflineQueue().length > 0 ? 'pending' : 'idle',
+    lastError: null,
+  });
 }
 
 export function initCloudSync(): void {

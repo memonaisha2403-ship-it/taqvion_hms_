@@ -134,6 +134,29 @@ function isAssignedDoctorIdentity(
   return false;
 }
 
+function buildBranchToHospitalMap(db: HmsDatabase, tenantId: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const b of db.branches || []) {
+    if (b.tenantId === tenantId && b.deletedAt === null && b.hospitalId) {
+      map.set(b.id, b.hospitalId);
+    }
+  }
+  return map;
+}
+
+function matchesSessionHospital(
+  session: SessionContext,
+  recordHospitalId: string | undefined,
+  recordBranchId: string | undefined,
+  branchToHospital: Map<string, string>
+): boolean {
+  if (!session.hospitalId) return true;
+  const resolvedHospitalId =
+    recordHospitalId || (recordBranchId ? branchToHospital.get(recordBranchId) : undefined);
+  if (!resolvedHospitalId) return true;
+  return resolvedHospitalId === session.hospitalId;
+}
+
 function findTeleconsultByIdOrAppointment(db: HmsDatabase, idOrApptId: string): TeleconsultSession | undefined {
   return db.teleconsultSessions.find(
     (t) => t.deletedAt === null && (t.id === idOrApptId || t.appointmentId === idOrApptId)
@@ -644,14 +667,20 @@ export const telemedicineApi = {
     requirePermission(db, session, 'telemedicine.view', 'telemedicine');
 
     const isPortalRole = session.activeRoleCode === 'patient_portal';
+    const isDoctorScopedRole =
+      session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident';
     const hasStaffDir = hasStaffDirectoryInDb(db, session.tenantId);
+    const branchToHospital = buildBranchToHospitalMap(db, session.tenantId);
+    const myDoctorIds = isDoctorScopedRole
+      ? resolveDoctorIdentityIds(db, session.tenantId, session.userId)
+      : new Set<string>();
 
-    // Strict tenant isolation (even when Super Admin is scoped to a hospital) + branch/hospital isolation
-    const allSchedules = db.teleconsultSchedules
+    // Strict tenant + hospital + branch isolation (even when Super Admin is scoped to a hospital)
+    const allSchedules = (db.teleconsultSchedules || [])
       .filter((s) => {
         if (s.deletedAt !== null || s.tenantId !== session.tenantId) return false;
         if (!canAccessBranch(session, s.branchId)) return false;
-        if (isPortalRole && session.hospitalId && s.hospitalId && s.hospitalId !== session.hospitalId) {
+        if (!matchesSessionHospital(session, s.hospitalId, s.branchId, branchToHospital)) {
           return false;
         }
         return true;
@@ -659,10 +688,10 @@ export const telemedicineApi = {
       .sort((a, b) => a.doctorName.localeCompare(b.doctorName) || a.branchId.localeCompare(b.branchId));
 
     const branchMap = new Map(
-      db.branches.filter((b) => b.tenantId === session.tenantId && b.deletedAt === null).map((b) => [b.id, b])
+      (db.branches || []).filter((b) => b.tenantId === session.tenantId && b.deletedAt === null).map((b) => [b.id, b])
     );
     const hospitalMap = new Map(
-      db.hospitals.filter((h) => h.tenantId === session.tenantId && h.deletedAt === null).map((h) => [h.id, h])
+      (db.hospitals || []).filter((h) => h.tenantId === session.tenantId && h.deletedAt === null).map((h) => [h.id, h])
     );
 
     const scheduleLocations: Record<string, TeleconsultScheduleLocation> = {};
@@ -699,23 +728,58 @@ export const telemedicineApi = {
       }
     }
 
-    let sessions = db.teleconsultSessions
-      .filter((s) => s.deletedAt === null && s.tenantId === session.tenantId && canAccessBranch(session, s.branchId))
+    const aptById = new Map(
+      (db.appointments || [])
+        .filter((a) => a.tenantId === session.tenantId && a.deletedAt === null)
+        .map((a) => [a.id, a])
+    );
+
+    let sessions = (db.teleconsultSessions || [])
+      .filter((s) => {
+        if (s.deletedAt !== null || s.tenantId !== session.tenantId) return false;
+        if (!canAccessBranch(session, s.branchId)) return false;
+        if (!matchesSessionHospital(session, s.hospitalId, s.branchId, branchToHospital)) return false;
+        return true;
+      })
       .sort((a, b) => `${b.scheduledDate} ${b.slotTime}`.localeCompare(`${a.scheduledDate} ${a.slotTime}`));
 
+    const familyIds = isPortalRole
+      ? new Set(resolvePortalPatients(db, session).map((p) => p.id))
+      : new Set<string>();
+
     if (isPortalRole) {
-      const familyIds = new Set(resolvePortalPatients(db, session).map((p) => p.id));
       sessions = sessions.filter((s) => familyIds.has(s.patientId));
+    } else if (isDoctorScopedRole) {
+      sessions = sessions.filter((s) => isAssignedDoctorIdentity(db, session, s, aptById.get(s.appointmentId)));
     }
 
+    const visibleSessionIds = new Set(sessions.map((s) => s.id));
+    const allTenantSessionIds = new Map(
+      (db.teleconsultSessions || [])
+        .filter((s) => s.tenantId === session.tenantId && s.deletedAt === null)
+        .map((s) => [s.id, s])
+    );
+
     const policy = getOrEnsureTenantPolicy(db, session);
-    const notifications = db.teleconsultNotifications
+    const notifications = (db.teleconsultNotifications || [])
       .filter((n) => n.deletedAt === null && n.tenantId === session.tenantId)
-      .filter((n) =>
-        isPortalRole
-          ? resolvePortalPatients(db, session).some((p) => p.id === n.recipientPatientId)
-          : true
-      )
+      .filter((n) => {
+        if (isPortalRole) {
+          return familyIds.has(n.recipientPatientId || '');
+        }
+        if (isDoctorScopedRole) {
+          if (n.teleconsultId && visibleSessionIds.has(n.teleconsultId)) return true;
+          if (!n.teleconsultId && n.recipientUserId && myDoctorIds.has(n.recipientUserId)) return true;
+          return false;
+        }
+        if (n.teleconsultId) {
+          const linked = allTenantSessionIds.get(n.teleconsultId);
+          if (!linked) return false;
+          if (!canAccessBranch(session, linked.branchId)) return false;
+          return matchesSessionHospital(session, linked.hospitalId, linked.branchId, branchToHospital);
+        }
+        return true;
+      })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
     const reports = isPortalRole
@@ -1402,12 +1466,12 @@ export const telemedicineApi = {
     };
     db.teleconsultSessions.unshift(tc);
 
-    // 5. Schedule pre-call reminder notification
+    // 5. Schedule pre-call reminder notification (targeted strictly to the assigned doctor & linked patient)
     db.teleconsultNotifications.unshift({
       id: generateId('telnotif'),
       tenantId: session.tenantId,
       teleconsultId: tc.id,
-      recipientUserId: session.userId,
+      recipientUserId: sch.doctorId,
       recipientPatientId: patient.id,
       kind: 'reminder',
       title: 'Pre-Call Teleconsultation Reminder',
@@ -1830,7 +1894,7 @@ export const telemedicineApi = {
         id: generateId('telnotif'),
         tenantId: session.tenantId,
         teleconsultId: tc.id,
-        recipientUserId: tc.createdBy,
+        recipientUserId: tc.doctorId,
         recipientPatientId: tc.patientId,
         kind: input.outcome === 'no_show' ? 'missed_call' : 'technical_failure',
         title: input.outcome === 'no_show' ? 'Missed Video Consultation' : 'Video Consultation Technical Failure',
@@ -2143,7 +2207,24 @@ export const telemedicineApi = {
   getTelemedicineReports(session: SessionContext): TeleconsultReportSummary {
     const db = getDb();
     requirePermission(db, session, 'telemedicine.view', 'telemedicine');
-    const rows = filterTenantRecords(session, db.teleconsultSessions);
+    const branchToHospital = buildBranchToHospitalMap(db, session.tenantId);
+    const isDoctorScopedRole =
+      session.activeRoleCode === 'doctor' || session.activeRoleCode === 'resident';
+    const aptById = isDoctorScopedRole
+      ? new Map(
+          (db.appointments || [])
+            .filter((a) => a.tenantId === session.tenantId && a.deletedAt === null)
+            .map((a) => [a.id, a])
+        )
+      : null;
+
+    const rows = filterTenantRecords(session, db.teleconsultSessions || []).filter((r) => {
+      if (!matchesSessionHospital(session, r.hospitalId, r.branchId, branchToHospital)) return false;
+      if (isDoctorScopedRole && aptById) {
+        return isAssignedDoctorIdentity(db, session, r, aptById.get(r.appointmentId));
+      }
+      return true;
+    });
     const totalSessions = rows.length;
     const bookedCount = rows.filter((r) => r.status === 'booked').length;
     const waitingCount = rows.filter((r) => r.status === 'patient_waiting').length;

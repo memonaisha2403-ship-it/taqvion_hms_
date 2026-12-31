@@ -1017,6 +1017,24 @@ export function TelemedicinePage() {
         );
       }
 
+      // Attempt official WhatsApp Business API delivery to patient & assigned doctor (never simulated; logged honestly)
+      void integrationsClient.notifyAppointmentEvent(session, {
+        templateKey: roomRes.roomStatus === 'READY' ? 'video_consultation_confirmation' : 'appointment_confirmation',
+        hospitalId: session.hospitalId,
+        branchId: session.branchId,
+        appointmentId: created.appointmentId || created.id,
+        teleconsultId: created.id,
+        patientName: created.patientName,
+        patientPhone: whatsappE164,
+        doctorId: created.doctorId,
+        doctorName: created.doctorName,
+        appointmentDate: created.scheduledDate,
+        slotTime: created.slotTime,
+        appointmentType: 'teleconsultation',
+        meetingUrl: roomRes.meetingUrl || roomRes.consultJoinUrl || roomRes.patientJoinUrl,
+        notifyDoctor: true,
+      });
+
       pushToast({
         variant: roomRes.roomStatus === 'READY' ? 'success' : 'warning',
         title:
@@ -1163,10 +1181,27 @@ export function TelemedicinePage() {
 
   const handleMarkOutcome = (id: string, outcome: 'no_show' | 'cancelled' | 'technical_failure') => {
     try {
-      api.telemedicine.completeOrCloseSession(session, id, {
+      const updated = api.telemedicine.completeOrCloseSession(session, id, {
         outcome,
         reasonOrNotes: `Updated from workspace queue (${outcome})`,
       });
+      if (outcome === 'cancelled') {
+        void integrationsClient.notifyAppointmentEvent(session, {
+          templateKey: 'appointment_cancelled',
+          hospitalId: session.hospitalId,
+          branchId: session.branchId,
+          appointmentId: updated.appointmentId,
+          teleconsultId: updated.id,
+          patientName: updated.patientName,
+          patientPhone: updated.patientMobile,
+          doctorId: updated.doctorId,
+          doctorName: updated.doctorName,
+          appointmentDate: updated.scheduledDate,
+          slotTime: updated.slotTime,
+          appointmentType: 'teleconsultation',
+          notifyDoctor: true,
+        });
+      }
       pushToast({ variant: 'info', title: `Updated to ${outcome.replace('_', ' ')}` });
       refresh();
     } catch (err) {
@@ -1176,7 +1211,25 @@ export function TelemedicinePage() {
 
   const handleDoctorReady = (id: string) => {
     try {
+      const tc = sessions.find((s) => s.id === id);
       api.telemedicine.sendDoctorReadyAlert(session, id);
+      if (tc) {
+        void integrationsClient.notifyAppointmentEvent(session, {
+          templateKey: 'doctor_ready',
+          hospitalId: session.hospitalId,
+          branchId: session.branchId,
+          appointmentId: tc.appointmentId,
+          teleconsultId: tc.id,
+          patientName: tc.patientName,
+          patientPhone: tc.patientMobile,
+          doctorId: tc.doctorId,
+          doctorName: tc.doctorName,
+          appointmentDate: tc.scheduledDate,
+          slotTime: tc.slotTime,
+          appointmentType: 'teleconsultation',
+          meetingUrl: tc.meetingUrl || tc.consultJoinUrl,
+        });
+      }
       pushToast({ variant: 'success', title: '"Doctor is ready" notification sent to patient' });
       refresh();
     } catch (err) {
@@ -1233,6 +1286,23 @@ export function TelemedicinePage() {
         teleconsultId: tcId,
       });
       await pullServerSnapshot(false).catch(() => false);
+      const completedTc = sessions.find((s) => s.id === tcId);
+      if (completedTc) {
+        void integrationsClient.notifyAppointmentEvent(session, {
+          templateKey: 'consultation_completed',
+          hospitalId: session.hospitalId,
+          branchId: session.branchId,
+          appointmentId: completedTc.appointmentId,
+          teleconsultId: completedTc.id,
+          patientName: completedTc.patientName,
+          patientPhone: completedTc.patientMobile,
+          doctorId: completedTc.doctorId,
+          doctorName: completedTc.doctorName,
+          appointmentDate: completedTc.scheduledDate,
+          slotTime: completedTc.slotTime,
+          appointmentType: 'teleconsultation',
+        });
+      }
       setBlockedByActiveConsult(null);
       refresh();
       pushToast({
@@ -2048,27 +2118,6 @@ export function TelemedicinePage() {
                           )}
                           {(tc.status === 'booked' || tc.status === 'patient_waiting' || tc.status === 'in_consultation') && (
                             <>
-                              {tc.status === 'in_consultation' && isAssignedDoctor && (
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={() => {
-                                    try {
-                                      api.telemedicine.completeOrCloseSession(session, tc.id, {
-                                        outcome: 'completed',
-                                        reasonOrNotes: 'Completed by assigned doctor from queue',
-                                      });
-                                      void flushSyncNow();
-                                      pushToast({ variant: 'success', title: 'Consultation completed — HMS admission closed' });
-                                      refresh();
-                                    } catch (err) {
-                                      pushToast({ variant: 'error', title: 'Complete failed', message: err instanceof Error ? err.message : '' });
-                                    }
-                                  }}
-                                >
-                                  Complete Consultation
-                                </Button>
-                              )}
                               <Button
                                 variant="outline"
                                 size="sm"
@@ -2600,7 +2649,7 @@ export function TelemedicinePage() {
                         : bookingDoctorOptions.length > 0
                           ? bookingDoctorOptions.map((d) => ({
                               value: d.doctorId,
-                              label: `${d.doctorName} — ${d.departmentName} — ${d.branchName} — ${formatINR(d.feePaise)}`,
+                              label: `${d.doctorName} (#${d.doctorId.slice(-4)}) — ${d.departmentName} — ${d.branchName} — ${formatINR(d.feePaise)}`,
                             }))
                           : [{ value: '', label: 'No teleconsult doctors are currently available at this hospital.' }]
                   }
@@ -2813,6 +2862,7 @@ export function TelemedicinePage() {
                       <div className="space-y-0.5">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-[#020B2D]">{sch.doctorName}</span>
+                          <span className="font-mono text-[10px] text-slate-400">#{sch.doctorId.slice(-4)}</span>
                           {loc?.roleLabel && <StatusChip tone="blue" label={loc.roleLabel} />}
                         </div>
                         <div className="text-xs text-slate-600">{sch.departmentName}</div>
