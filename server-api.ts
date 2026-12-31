@@ -125,6 +125,16 @@ function getFounderInitialPassword(): string {
   return normalizeEnvValue(process.env.FOUNDER_INITIAL_PASSWORD);
 }
 
+function isFounderForceResetEnabled(): boolean {
+  const val = normalizeEnvValue(process.env.FOUNDER_FORCE_PASSWORD_RESET).toLowerCase();
+  return val === 'true' || val === '1' || val === 'yes';
+}
+
+function isFounderRequirePasswordChangeEnabled(): boolean {
+  const val = normalizeEnvValue(process.env.FOUNDER_REQUIRE_PASSWORD_CHANGE).toLowerCase();
+  return val === 'true' || val === '1' || val === 'yes';
+}
+
 interface ServerCredEntry {
   userId: string;
   email: string;
@@ -907,19 +917,24 @@ function reconcileFounderAccount(): boolean {
   }
 
   // Hash FOUNDER_INITIAL_PASSWORD from server-only env secret if provided.
-  // Never overwrite a password intentionally changed in-app ('changed') or claimed via one-time setup ('setup').
+  // Never overwrite a password intentionally changed in-app ('changed') or claimed via one-time setup ('setup')
+  // UNLESS FOUNDER_FORCE_PASSWORD_RESET=true is explicitly enabled for a controlled Founder-only reset.
   const envFounderPassword = getFounderInitialPassword();
+  const forceFounderReset = isFounderForceResetEnabled();
+  const requireChangeAfterEnv = isFounderRequirePasswordChangeEnabled();
   const currentCred = serverCreds[FOUNDER_USER_ID];
   if (envFounderPassword.length >= 8) {
     const canSyncFromEnv =
+      forceFounderReset ||
       !currentCred ||
       currentCred.source === 'env' ||
       (currentCred.source !== 'changed' && currentCred.source !== 'setup');
 
-    if (
-      !currentCred ||
-      (canSyncFromEnv && !verifyPasswordScrypt(envFounderPassword, currentCred.salt, currentCred.hash))
-    ) {
+    const alreadyMatchesEnv = Boolean(
+      currentCred && verifyPasswordScrypt(envFounderPassword, currentCred.salt, currentCred.hash)
+    );
+
+    if (!currentCred || (canSyncFromEnv && !alreadyMatchesEnv)) {
       const { salt, hash } = hashPasswordScrypt(envFounderPassword);
       serverCreds[FOUNDER_USER_ID] = {
         userId: FOUNDER_USER_ID,
@@ -930,13 +945,31 @@ function reconcileFounderAccount(): boolean {
         updatedAt: ts,
       };
       credsChanged = true;
-      founder.passwordResetRequired = true;
+      founder.passwordResetRequired = requireChangeAfterEnv;
+      founder.lastPasswordResetAt = ts;
       founder.updatedAt = ts;
+      founder.version = (founder.version || 1) + 1;
       dbChanged = true;
-    } else if (currentCred.email !== founderEmail) {
-      currentCred.email = founderEmail;
-      currentCred.updatedAt = ts;
-      credsChanged = true;
+      console.info(
+        `[taqvion] Founder credential synchronized from server environment (${forceFounderReset ? 'force-reset' : 'env'}).`
+      );
+    } else {
+      if (currentCred.email !== founderEmail) {
+        currentCred.email = founderEmail;
+        currentCred.updatedAt = ts;
+        credsChanged = true;
+      }
+      if (
+        (forceFounderReset || currentCred.source === 'env') &&
+        alreadyMatchesEnv &&
+        !requireChangeAfterEnv &&
+        founder.passwordResetRequired
+      ) {
+        founder.passwordResetRequired = false;
+        founder.updatedAt = ts;
+        founder.version = (founder.version || 1) + 1;
+        dbChanged = true;
+      }
     }
   } else {
     if (envFounderPassword.length > 0 && !warnedShortFounderPassword) {

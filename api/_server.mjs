@@ -13476,6 +13476,14 @@ function getFounderEmail() {
 function getFounderInitialPassword() {
   return normalizeEnvValue(process.env.FOUNDER_INITIAL_PASSWORD);
 }
+function isFounderForceResetEnabled() {
+  const val = normalizeEnvValue(process.env.FOUNDER_FORCE_PASSWORD_RESET).toLowerCase();
+  return val === "true" || val === "1" || val === "yes";
+}
+function isFounderRequirePasswordChangeEnabled() {
+  const val = normalizeEnvValue(process.env.FOUNDER_REQUIRE_PASSWORD_CHANGE).toLowerCase();
+  return val === "true" || val === "1" || val === "yes";
+}
 var MAX_ROLLING_BACKUPS = 30;
 var AUTO_BACKUP_MIN_INTERVAL_MS = 2e4;
 var lastAutoBackupRunMs = 0;
@@ -13939,10 +13947,15 @@ function reconcileFounderAccount() {
     credsChanged = true;
   }
   const envFounderPassword = getFounderInitialPassword();
+  const forceFounderReset = isFounderForceResetEnabled();
+  const requireChangeAfterEnv = isFounderRequirePasswordChangeEnabled();
   const currentCred = serverCreds[FOUNDER_USER_ID];
   if (envFounderPassword.length >= 8) {
-    const canSyncFromEnv = !currentCred || currentCred.source === "env" || currentCred.source !== "changed" && currentCred.source !== "setup";
-    if (!currentCred || canSyncFromEnv && !verifyPasswordScrypt(envFounderPassword, currentCred.salt, currentCred.hash)) {
+    const canSyncFromEnv = forceFounderReset || !currentCred || currentCred.source === "env" || currentCred.source !== "changed" && currentCred.source !== "setup";
+    const alreadyMatchesEnv = Boolean(
+      currentCred && verifyPasswordScrypt(envFounderPassword, currentCred.salt, currentCred.hash)
+    );
+    if (!currentCred || canSyncFromEnv && !alreadyMatchesEnv) {
       const { salt, hash } = hashPasswordScrypt(envFounderPassword);
       serverCreds[FOUNDER_USER_ID] = {
         userId: FOUNDER_USER_ID,
@@ -13953,13 +13966,26 @@ function reconcileFounderAccount() {
         updatedAt: ts
       };
       credsChanged = true;
-      founder.passwordResetRequired = true;
+      founder.passwordResetRequired = requireChangeAfterEnv;
+      founder.lastPasswordResetAt = ts;
       founder.updatedAt = ts;
+      founder.version = (founder.version || 1) + 1;
       dbChanged = true;
-    } else if (currentCred.email !== founderEmail) {
-      currentCred.email = founderEmail;
-      currentCred.updatedAt = ts;
-      credsChanged = true;
+      console.info(
+        `[taqvion] Founder credential synchronized from server environment (${forceFounderReset ? "force-reset" : "env"}).`
+      );
+    } else {
+      if (currentCred.email !== founderEmail) {
+        currentCred.email = founderEmail;
+        currentCred.updatedAt = ts;
+        credsChanged = true;
+      }
+      if ((forceFounderReset || currentCred.source === "env") && alreadyMatchesEnv && !requireChangeAfterEnv && founder.passwordResetRequired) {
+        founder.passwordResetRequired = false;
+        founder.updatedAt = ts;
+        founder.version = (founder.version || 1) + 1;
+        dbChanged = true;
+      }
     }
   } else {
     if (envFounderPassword.length > 0 && !warnedShortFounderPassword) {
