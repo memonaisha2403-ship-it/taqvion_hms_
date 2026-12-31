@@ -1,6 +1,7 @@
 import {
   DB_STORAGE_KEY,
   OPD_BROADCAST_CHANNEL,
+  applyDeltaFromServer,
   clearPendingTombstones,
   getDb,
   getPendingTombstones,
@@ -60,12 +61,18 @@ export interface MigrationReport {
 
 const SYNC_QUEUE_KEY = 'taqvion_hms_sync_queue_v2';
 const CLIENT_ID_KEY = 'taqvion_hms_client_id_v1';
+const POLL_INTERVAL_NO_SSE_MS = 30_000;
+const POLL_INTERVAL_WITH_SSE_MS = 60_000;
+const REVISION_CHECK_MIN_GAP_MS = 5_000;
+const FOCUS_CHECK_MIN_GAP_MS = 10_000;
 
 interface QueuedSyncMutation {
   clientMutationId: string;
   baseRevision: number;
-  db: HmsDatabase;
+  delta?: Record<string, Record<string, unknown>[]>;
+  db?: HmsDatabase;
   tombstones?: Record<string, Record<string, string>>;
+  auditSequence?: number;
   queuedAt: string;
 }
 
@@ -85,15 +92,24 @@ let status: CloudSyncStatus = {
 
 let initialized = false;
 let sse: EventSource | null = null;
+let sseSupported: boolean | null = null;
+let sseConnected = false;
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let retryAttempt = 0;
+let pollFailureCount = 0;
+let lastRevisionCheckMs = 0;
+let lastFocusCheckMs = 0;
+let lastSnapshotEtag: string | null = null;
 let pushing = false;
 let pulling = false;
+let activePullPromise: Promise<boolean> | null = null;
+let activeCheckPromise: Promise<boolean> | null = null;
 let activeAuthToken: string | null = null;
 let memoryOfflineQueue: QueuedSyncMutation[] | null = null;
+let syncedFingerprints: Map<string, Map<string, string>> | null = null;
 const statusListeners = new Set<(s: CloudSyncStatus) => void>();
 
 function emitStatus(patch: Partial<CloudSyncStatus>): void {
@@ -151,6 +167,99 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
   return headers;
 }
 
+function rebuildSyncedFingerprints(db: HmsDatabase): void {
+  const map = new Map<string, Map<string, string>>();
+  for (const [col, val] of Object.entries(db as unknown as Record<string, unknown>)) {
+    if (!Array.isArray(val)) continue;
+    const colMap = new Map<string, string>();
+    for (const item of val) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id === 'string' && rec.id) {
+        colMap.set(rec.id, JSON.stringify(rec));
+      }
+    }
+    map.set(col, colMap);
+  }
+  syncedFingerprints = map;
+}
+
+function applyFingerprintsForDelta(
+  changes: Record<string, Record<string, unknown>[]>,
+  tombstones?: Record<string, Record<string, string>>
+): void {
+  if (!syncedFingerprints) return;
+  for (const [col, rows] of Object.entries(changes || {})) {
+    if (!Array.isArray(rows)) continue;
+    let colMap = syncedFingerprints.get(col);
+    if (!colMap) {
+      colMap = new Map<string, string>();
+      syncedFingerprints.set(col, colMap);
+    }
+    for (const rec of rows) {
+      if (rec && typeof rec.id === 'string' && rec.id) {
+        colMap.set(rec.id, JSON.stringify(rec));
+      }
+    }
+  }
+  if (tombstones) {
+    for (const [col, idMap] of Object.entries(tombstones)) {
+      const colMap = syncedFingerprints.get(col);
+      if (!colMap || !idMap) continue;
+      for (const id of Object.keys(idMap)) {
+        colMap.delete(id);
+      }
+    }
+  }
+}
+
+function computeClientDelta(db: HmsDatabase): Record<string, Record<string, unknown>[]> | null {
+  if (!syncedFingerprints) return null;
+  const delta: Record<string, Record<string, unknown>[]> = {};
+  for (const [col, val] of Object.entries(db as unknown as Record<string, unknown>)) {
+    if (!Array.isArray(val)) continue;
+    const prevCol = syncedFingerprints.get(col);
+    const changed: Record<string, unknown>[] = [];
+    for (const item of val) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id !== 'string' || !rec.id) continue;
+      const fp = JSON.stringify(rec);
+      if (!prevCol || prevCol.get(rec.id) !== fp) {
+        changed.push(rec);
+      }
+    }
+    if (changed.length > 0) {
+      delta[col] = changed;
+    }
+  }
+  return delta;
+}
+
+function mergeDeltaMaps(
+  base: Record<string, Record<string, unknown>[]> | undefined,
+  next: Record<string, Record<string, unknown>[]>
+): Record<string, Record<string, unknown>[]> {
+  const out: Record<string, Record<string, unknown>[]> = {};
+  const addMap = (src: Record<string, Record<string, unknown>[]> | undefined) => {
+    if (!src) return;
+    for (const [col, rows] of Object.entries(src)) {
+      if (!Array.isArray(rows) || rows.length === 0) continue;
+      const byId = new Map<string, Record<string, unknown>>();
+      for (const existing of out[col] ?? []) {
+        if (typeof existing.id === 'string') byId.set(existing.id, existing);
+      }
+      for (const row of rows) {
+        if (row && typeof row.id === 'string') byId.set(row.id, row);
+      }
+      out[col] = [...byId.values()];
+    }
+  };
+  addMap(base);
+  addMap(next);
+  return out;
+}
+
 function loadOfflineQueue(): QueuedSyncMutation[] {
   if (typeof window === 'undefined') return [];
   if (memoryOfflineQueue && memoryOfflineQueue.length > 0) {
@@ -178,26 +287,43 @@ function saveOfflineQueue(queue: QueuedSyncMutation[]): void {
     emitStatus({ pendingMutations: 0 });
     return;
   }
-  // Always preserve the latest full snapshot merged with all accumulated tombstones
+
   const combinedTombstones: Record<string, Record<string, string>> = {};
+  let combinedDelta: Record<string, Record<string, unknown>[]> | undefined;
+  let allDelta = true;
   for (const q of queue) {
-    if (!q.tombstones) continue;
-    for (const [col, map] of Object.entries(q.tombstones)) {
-      if (!combinedTombstones[col]) combinedTombstones[col] = {};
-      Object.assign(combinedTombstones[col], map);
+    if (q.tombstones) {
+      for (const [col, map] of Object.entries(q.tombstones)) {
+        if (!combinedTombstones[col]) combinedTombstones[col] = {};
+        Object.assign(combinedTombstones[col], map);
+      }
+    }
+    if (q.delta) {
+      combinedDelta = mergeDeltaMaps(combinedDelta, q.delta);
+    } else {
+      allDelta = false;
     }
   }
   const latest = queue[queue.length - 1];
-  const compacted: QueuedSyncMutation = {
-    ...latest,
-    tombstones: Object.keys(combinedTombstones).length > 0 ? combinedTombstones : latest.tombstones,
-  };
+  const compacted: QueuedSyncMutation = allDelta
+    ? {
+        clientMutationId: latest.clientMutationId,
+        baseRevision: latest.baseRevision,
+        delta: combinedDelta ?? {},
+        tombstones: Object.keys(combinedTombstones).length > 0 ? combinedTombstones : latest.tombstones,
+        auditSequence: latest.auditSequence,
+        queuedAt: latest.queuedAt,
+      }
+    : {
+        ...latest,
+        tombstones: Object.keys(combinedTombstones).length > 0 ? combinedTombstones : latest.tombstones,
+      };
   memoryOfflineQueue = [compacted];
   try {
     window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify([compacted]));
     memoryOfflineQueue = null;
   } catch {
-    // Keep the compacted mutation in memory so flushSyncNow still uploads it reliably
+    // Keep compacted mutation in memory so flushSyncNow still uploads it reliably
   }
   emitStatus({ pendingMutations: 1 });
 }
@@ -206,8 +332,10 @@ function saveOfflineQueue(queue: QueuedSyncMutation[]): void {
 export function applyServerSnapshot(db: HmsDatabase, revision?: number, updatedAt?: string): void {
   if (!db || db.schemaVersion !== 11) return;
   replaceDbFromServer(db);
+  rebuildSyncedFingerprints(db);
   saveOfflineQueue([]);
   clearPendingTombstones();
+  lastSnapshotEtag = null;
   emitStatus({
     state: 'synced',
     revision: typeof revision === 'number' ? revision : status.revision,
@@ -242,126 +370,269 @@ function scheduleRetry(): void {
   }, delay);
 }
 
-/** Pull authoritative tenant-scoped snapshot from server (Device A <-> Device B live sync). */
-export async function pullServerSnapshot(forceOverwrite = false): Promise<boolean> {
-  if (typeof window === 'undefined' || pulling) return false;
-  const token = getCurrentToken();
-  if (!token) {
-    // Not signed in yet — do not fetch tenant data unauthenticated
-    emitStatus({ state: loadOfflineQueue().length > 0 ? 'pending' : 'idle' });
-    return false;
+function updateSseCapability(flag: unknown): void {
+  if (typeof flag !== 'boolean') return;
+  const prev = sseSupported;
+  sseSupported = flag;
+  if (flag === false) {
+    disconnectEventStream();
   }
-  if (!navigator.onLine) {
-    emitStatus({ state: 'offline', lastError: 'Device is offline; showing cached copy.' });
-    return false;
-  }
-
-  // If local unsynced changes exist and we aren't force-overwriting, push & merge via server first!
-  const pending = loadOfflineQueue();
-  if (pending.length > 0 && !forceOverwrite) {
-    await flushMutationQueue();
-    return loadOfflineQueue().length === 0;
-  }
-
-  pulling = true;
-  emitStatus({ state: 'syncing', lastError: null });
-  try {
-    const res = await fetch('/api/v1/state/snapshot', {
-      method: 'GET',
-      headers: authHeaders({ Accept: 'application/json' }),
-      cache: 'no-store',
-    });
-    if (res.status === 401) {
-      emitStatus({ state: 'idle', lastError: 'Session expired. Please sign in again.' });
-      return false;
-    }
-    if (!res.ok) {
-      emitStatus({
-        state: 'offline',
-        lastError: `Server unavailable (${res.status}). Running on cached copy.`,
-      });
-      return false;
-    }
-    const body = (await res.json()) as {
-      revision: number;
-      backend?: string;
-      updatedAt?: string;
-      lastBackupAt?: string | null;
-      backupCount?: number;
-      lastBackupChecksum?: string | null;
-      db: HmsDatabase;
-    };
-    if (!body?.db || body.db.schemaVersion !== 11) {
-      emitStatus({ state: 'offline', lastError: 'Unexpected server schema version.' });
-      return false;
-    }
-
-    const hadNewRevision = body.revision > status.revision && status.revision > 0;
-    replaceDbFromServer(body.db);
-    if (forceOverwrite) {
-      saveOfflineQueue([]);
-      clearPendingTombstones();
-    }
-    emitStatus({
-      state: 'synced',
-      revision: body.revision,
-      backendMode: body.backend ?? 'express-transactional-store',
-      lastSyncedAt: body.updatedAt ?? new Date().toISOString(),
-      lastBackupAt: body.lastBackupAt ?? status.lastBackupAt,
-      backupCount: body.backupCount ?? status.backupCount,
-      lastBackupChecksum: body.lastBackupChecksum ?? status.lastBackupChecksum,
-      lastError: null,
-      remoteSyncTick: hadNewRevision ? status.remoteSyncTick + 1 : status.remoteSyncTick,
-    });
-    return true;
-  } catch (err) {
-    emitStatus({
-      state: 'offline',
-      lastError: err instanceof Error ? err.message : 'Network error reaching cloud sync server.',
-    });
-    return false;
-  } finally {
-    pulling = false;
+  if (prev !== flag && pollTimer) {
+    stopPolling();
+    startPolling();
   }
 }
 
-/** Lightweight revision check (tiny JSON) used as polling fallback when SSE drops behind proxies. */
-async function checkServerRevision(): Promise<void> {
-  if (typeof window === 'undefined' || !getCurrentToken() || !navigator.onLine || pushing || pulling) return;
-  if (document.visibilityState === 'hidden') return;
+/**
+ * Pull authoritative tenant-scoped updates from server.
+ * Uses incremental `/api/v1/state/delta` whenever a baseline revision exists (saving massive transfer),
+ * and falls back to ETag-validated `/api/v1/state/snapshot` only when needed.
+ */
+export async function pullServerSnapshot(forceOverwrite = false): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  if (activePullPromise && !forceOverwrite) {
+    return activePullPromise;
+  }
+
+  const run = async (): Promise<boolean> => {
+    const token = getCurrentToken();
+    if (!token) {
+      emitStatus({ state: loadOfflineQueue().length > 0 ? 'pending' : 'idle' });
+      return false;
+    }
+    if (!navigator.onLine) {
+      emitStatus({ state: 'offline', lastError: 'Device is offline; showing cached copy.' });
+      return false;
+    }
+
+    const pending = loadOfflineQueue();
+    if (pending.length > 0 && !forceOverwrite) {
+      await flushMutationQueue();
+      return loadOfflineQueue().length === 0;
+    }
+
+    pulling = true;
+    emitStatus({ state: 'syncing', lastError: null });
+    try {
+      // Incremental delta sync whenever we already hold a synced baseline
+      if (!forceOverwrite && status.revision > 0 && syncedFingerprints) {
+        const deltaRes = await fetch(
+          `/api/v1/state/delta?sinceRevision=${encodeURIComponent(String(status.revision))}`,
+          {
+            method: 'GET',
+            headers: authHeaders({ Accept: 'application/json' }),
+            cache: 'no-store',
+          }
+        );
+        if (deltaRes.status === 401) {
+          emitStatus({ state: 'idle', lastError: 'Session expired. Please sign in again.' });
+          return false;
+        }
+        if (deltaRes.ok) {
+          const dBody = (await deltaRes.json()) as {
+            revision: number;
+            updatedAt?: string;
+            unchanged?: boolean;
+            fullSnapshotRequired?: boolean;
+            auditSequence?: number;
+            changes?: Record<string, Record<string, unknown>[]>;
+            tombstones?: Record<string, Record<string, string>>;
+            lastBackupAt?: string | null;
+            backupCount?: number;
+            lastBackupChecksum?: string | null;
+            backend?: string;
+          };
+
+          if (!dBody.fullSnapshotRequired) {
+            if (dBody.unchanged) {
+              emitStatus({
+                state: 'synced',
+                revision: dBody.revision,
+                backendMode: dBody.backend ?? status.backendMode,
+                lastError: null,
+              });
+              return false;
+            }
+            const applied = applyDeltaFromServer(
+              dBody.changes ?? {},
+              dBody.tombstones,
+              dBody.auditSequence
+            );
+            applyFingerprintsForDelta(dBody.changes ?? {}, dBody.tombstones);
+            const hadNewRevision = dBody.revision > status.revision;
+            emitStatus({
+              state: 'synced',
+              revision: dBody.revision,
+              backendMode: dBody.backend ?? status.backendMode,
+              lastSyncedAt: dBody.updatedAt ?? new Date().toISOString(),
+              lastBackupAt: dBody.lastBackupAt ?? status.lastBackupAt,
+              backupCount: dBody.backupCount ?? status.backupCount,
+              lastBackupChecksum: dBody.lastBackupChecksum ?? status.lastBackupChecksum,
+              lastError: null,
+              remoteSyncTick: hadNewRevision && applied > 0 ? status.remoteSyncTick + 1 : status.remoteSyncTick,
+            });
+            return applied > 0;
+          }
+        } else if (deltaRes.status >= 500) {
+          emitStatus({
+            state: 'offline',
+            lastError: `Database unavailable (${deltaRes.status}). Running on cached copy.`,
+          });
+          return false;
+        }
+      }
+
+      // Full snapshot fetch (initial login, forceOverwrite, or server requested baseline) with ETag support
+      const extraHeaders: Record<string, string> = { Accept: 'application/json' };
+      if (!forceOverwrite && lastSnapshotEtag && syncedFingerprints) {
+        extraHeaders['If-None-Match'] = lastSnapshotEtag;
+      }
+      const res = await fetch('/api/v1/state/snapshot', {
+        method: 'GET',
+        headers: authHeaders(extraHeaders),
+        cache: 'no-store',
+      });
+      if (res.status === 304) {
+        emitStatus({ state: 'synced', lastError: null });
+        return false;
+      }
+      if (res.status === 401) {
+        emitStatus({ state: 'idle', lastError: 'Session expired. Please sign in again.' });
+        return false;
+      }
+      if (!res.ok) {
+        emitStatus({
+          state: 'offline',
+          lastError: `Server unavailable (${res.status}). Running on cached copy.`,
+        });
+        return false;
+      }
+      const etag = res.headers.get('ETag');
+      if (etag) lastSnapshotEtag = etag;
+
+      const body = (await res.json()) as {
+        revision: number;
+        backend?: string;
+        sseSupported?: boolean;
+        updatedAt?: string;
+        lastBackupAt?: string | null;
+        backupCount?: number;
+        lastBackupChecksum?: string | null;
+        db: HmsDatabase;
+      };
+      if (!body?.db || body.db.schemaVersion !== 11) {
+        emitStatus({ state: 'offline', lastError: 'Unexpected server schema version.' });
+        return false;
+      }
+      updateSseCapability(body.sseSupported);
+
+      const hadNewRevision = body.revision > status.revision && status.revision > 0;
+      replaceDbFromServer(body.db);
+      rebuildSyncedFingerprints(body.db);
+      if (forceOverwrite) {
+        saveOfflineQueue([]);
+        clearPendingTombstones();
+      }
+      emitStatus({
+        state: 'synced',
+        revision: body.revision,
+        backendMode: body.backend ?? 'express-transactional-store',
+        lastSyncedAt: body.updatedAt ?? new Date().toISOString(),
+        lastBackupAt: body.lastBackupAt ?? status.lastBackupAt,
+        backupCount: body.backupCount ?? status.backupCount,
+        lastBackupChecksum: body.lastBackupChecksum ?? status.lastBackupChecksum,
+        lastError: null,
+        remoteSyncTick: hadNewRevision ? status.remoteSyncTick + 1 : status.remoteSyncTick,
+      });
+      return true;
+    } catch (err) {
+      emitStatus({
+        state: 'offline',
+        lastError: err instanceof Error ? err.message : 'Network error reaching cloud sync server.',
+      });
+      return false;
+    } finally {
+      pulling = false;
+      activePullPromise = null;
+    }
+  };
+
+  activePullPromise = run();
+  return activePullPromise;
+}
+
+/**
+ * Lightweight revision check (~180 bytes). Only triggers an incremental delta fetch
+ * when the server reports a strictly newer revision. Deduplicated and throttled.
+ */
+export async function checkServerRevision(force = false): Promise<boolean> {
+  if (typeof window === 'undefined' || !getCurrentToken() || !navigator.onLine || pushing || pulling) {
+    return false;
+  }
+  if (document.visibilityState === 'hidden') return false;
+
+  const now = Date.now();
+  if (!force && now - lastRevisionCheckMs < REVISION_CHECK_MIN_GAP_MS) {
+    return false;
+  }
+  if (activeCheckPromise) {
+    return activeCheckPromise;
+  }
 
   // Flush any pending offline queue automatically
   if (loadOfflineQueue().length > 0) {
     void flushMutationQueue();
-    return;
+    return false;
   }
 
-  try {
-    const res = await fetch('/api/v1/sync/revision', {
-      method: 'GET',
-      headers: authHeaders({ Accept: 'application/json' }),
-      cache: 'no-store',
-    });
-    if (!res.ok) return;
-    const body = (await res.json()) as {
-      revision: number;
-      lastBackupAt?: string | null;
-      backupCount?: number;
-      lastBackupChecksum?: string | null;
-    };
-    if (typeof body.lastBackupAt === 'string') {
-      emitStatus({
-        lastBackupAt: body.lastBackupAt,
-        backupCount: body.backupCount ?? status.backupCount,
-        lastBackupChecksum: body.lastBackupChecksum ?? status.lastBackupChecksum,
+  lastRevisionCheckMs = now;
+  const run = async (): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/v1/sync/revision', {
+        method: 'GET',
+        headers: authHeaders({ Accept: 'application/json' }),
+        cache: 'no-store',
       });
+      if (!res.ok) {
+        pollFailureCount += 1;
+        if (res.status >= 500) {
+          emitStatus({
+            state: 'offline',
+            lastError: `Database temporarily unavailable (${res.status}).`,
+          });
+        }
+        return false;
+      }
+      pollFailureCount = 0;
+      const body = (await res.json()) as {
+        revision: number;
+        sseSupported?: boolean;
+        lastBackupAt?: string | null;
+        backupCount?: number;
+        lastBackupChecksum?: string | null;
+      };
+      updateSseCapability(body.sseSupported);
+      if (typeof body.lastBackupAt === 'string') {
+        emitStatus({
+          lastBackupAt: body.lastBackupAt,
+          backupCount: body.backupCount ?? status.backupCount,
+          lastBackupChecksum: body.lastBackupChecksum ?? status.lastBackupChecksum,
+        });
+      }
+      if (typeof body.revision === 'number' && body.revision > status.revision) {
+        return await pullServerSnapshot(false);
+      }
+      return false;
+    } catch {
+      pollFailureCount += 1;
+      return false;
+    } finally {
+      activeCheckPromise = null;
     }
-    if (typeof body.revision === 'number' && body.revision > status.revision) {
-      await pullServerSnapshot(false);
-    }
-  } catch {
-    // stay quiet during background poll
-  }
+  };
+
+  activeCheckPromise = run();
+  return activeCheckPromise;
 }
 
 async function flushMutationQueue(): Promise<void> {
@@ -391,17 +662,33 @@ async function flushMutationQueue(): Promise<void> {
   const latest = queue[queue.length - 1];
   const queuedTombstones = latest.tombstones ?? getPendingTombstones();
 
+  const hasDeltaPayload = Boolean(latest.delta);
+  const payload = hasDeltaPayload
+    ? {
+        clientMutationId: latest.clientMutationId,
+        baseRevision: status.revision || latest.baseRevision,
+        clientId: getClientId(),
+        preferDelta: true,
+        delta: {
+          ...latest.delta,
+          ...(typeof latest.auditSequence === 'number' ? { auditSequence: latest.auditSequence } : {}),
+        },
+        tombstones: queuedTombstones,
+      }
+    : {
+        clientMutationId: latest.clientMutationId,
+        baseRevision: status.revision || latest.baseRevision,
+        clientId: getClientId(),
+        preferDelta: Boolean(syncedFingerprints),
+        db: latest.db,
+        tombstones: queuedTombstones,
+      };
+
   try {
     const res = await fetch('/api/v1/state/sync', {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        clientMutationId: latest.clientMutationId,
-        baseRevision: status.revision || latest.baseRevision,
-        clientId: getClientId(),
-        db: latest.db,
-        tombstones: queuedTombstones,
-      }),
+      body: JSON.stringify(payload),
     });
 
     if (res.status === 401) {
@@ -438,6 +725,9 @@ async function flushMutationQueue(): Promise<void> {
       lastBackupAt?: string | null;
       backupCount?: number;
       lastBackupChecksum?: string | null;
+      delta?: Record<string, Record<string, unknown>[]>;
+      tombstones?: Record<string, Record<string, string>>;
+      auditSequence?: number;
       db?: HmsDatabase;
     };
 
@@ -452,7 +742,15 @@ async function flushMutationQueue(): Promise<void> {
       saveOfflineQueue([]);
       if (body.db && body.db.schemaVersion === 11) {
         replaceDbFromServer(body.db);
+        rebuildSyncedFingerprints(body.db);
+      } else if (body.delta) {
+        if (latest.delta) {
+          applyFingerprintsForDelta(latest.delta, queuedTombstones);
+        }
+        applyDeltaFromServer(body.delta, body.tombstones, body.auditSequence);
+        applyFingerprintsForDelta(body.delta, body.tombstones);
       }
+      lastSnapshotEtag = null;
       retryAttempt = 0;
       emitStatus({
         state: 'synced',
@@ -465,7 +763,6 @@ async function flushMutationQueue(): Promise<void> {
         lastError: null,
       });
     } else {
-      // Another edit happened during upload — immediately push the newer queued state
       pushing = false;
       void flushMutationQueue();
       return;
@@ -499,14 +796,35 @@ function schedulePush(db: HmsDatabase): void {
     mergedTombstones[col] = { ...(mergedTombstones[col] ?? {}), ...map };
   }
 
-  const entry: QueuedSyncMutation = {
-    clientMutationId: makeMutationId(),
-    baseRevision: status.revision,
-    db,
-    tombstones: mergedTombstones,
-    queuedAt: new Date().toISOString(),
-  };
-  saveOfflineQueue([entry]);
+  // Send only dirty records when we already have a synced baseline!
+  const computedDelta = computeClientDelta(db);
+  const entry: QueuedSyncMutation = computedDelta !== null
+    ? {
+        clientMutationId: makeMutationId(),
+        baseRevision: status.revision,
+        delta: computedDelta,
+        tombstones: mergedTombstones,
+        auditSequence: db.auditSequence,
+        queuedAt: new Date().toISOString(),
+      }
+    : {
+        clientMutationId: makeMutationId(),
+        baseRevision: status.revision,
+        db,
+        tombstones: mergedTombstones,
+        queuedAt: new Date().toISOString(),
+      };
+
+  // Skip no-op empty delta pushes
+  if (
+    entry.delta &&
+    Object.keys(entry.delta).length === 0 &&
+    Object.keys(mergedTombstones).length === 0
+  ) {
+    return;
+  }
+
+  saveOfflineQueue([...prevQueue, entry]);
   if (getCurrentToken() && navigator.onLine) {
     emitStatus({ state: 'pending' });
   } else if (!navigator.onLine) {
@@ -516,7 +834,7 @@ function schedulePush(db: HmsDatabase): void {
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = setTimeout(() => {
     void flushMutationQueue();
-  }, 150);
+  }, 250);
 }
 
 /** Immediately flush any queued local mutations to the server. */
@@ -549,6 +867,7 @@ export async function syncLocalChangesToServerNow(): Promise<boolean> {
   }
   try {
     await migrateLocalDataToServer();
+    rebuildSyncedFingerprints(getDb());
     saveOfflineQueue([]);
     clearPendingTombstones();
     return true;
@@ -558,6 +877,7 @@ export async function syncLocalChangesToServerNow(): Promise<boolean> {
 }
 
 function disconnectEventStream(): void {
+  sseConnected = false;
   if (sseReconnectTimer) {
     clearTimeout(sseReconnectTimer);
     sseReconnectTimer = null;
@@ -570,22 +890,32 @@ function disconnectEventStream(): void {
 
 function connectEventStream(): void {
   if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+  // On serverless deployments (e.g. Vercel), SSE is closed immediately — rely on lightweight revision checks instead.
+  if (sseSupported === false) return;
   const token = getCurrentToken();
   disconnectEventStream();
   if (!token) return;
 
   try {
     sse = new EventSource(`/api/v1/sync/events?token=${encodeURIComponent(token)}`);
+    sse.onopen = () => {
+      sseConnected = true;
+    };
     sse.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as {
           type?: string;
+          sseSupported?: boolean;
           revision?: number;
           sourceClientId?: string;
           lastBackupAt?: string | null;
           backupCount?: number;
           backend?: string;
         };
+        if (msg.sseSupported === false) {
+          updateSseCapability(false);
+          return;
+        }
         if (msg.backend || msg.lastBackupAt !== undefined) {
           emitStatus({
             backendMode: msg.backend ?? status.backendMode,
@@ -611,11 +941,11 @@ function connectEventStream(): void {
         emitStatus({ state: 'offline' });
         return;
       }
+      if (sseSupported === false) return;
       if (getCurrentToken()) {
         sseReconnectTimer = setTimeout(() => {
           connectEventStream();
-          void checkServerRevision();
-        }, 4000);
+        }, 15_000);
       }
     };
   } catch {
@@ -625,9 +955,15 @@ function connectEventStream(): void {
 
 function startPolling(): void {
   if (pollTimer || typeof window === 'undefined') return;
+  const intervalMs = sseConnected && sseSupported !== false
+    ? POLL_INTERVAL_WITH_SSE_MS
+    : POLL_INTERVAL_NO_SSE_MS;
   pollTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return;
+    // Back off during consecutive backend outages
+    if (pollFailureCount >= 3 && Math.random() < 0.5) return;
     void checkServerRevision();
-  }, 6000);
+  }, intervalMs);
 }
 
 function stopPolling(): void {
@@ -647,10 +983,10 @@ export async function startAuthenticatedCloudSync(
   if (!getCurrentToken()) return;
 
   if (options?.forceOverwrite) {
+    lastSnapshotEtag = null;
     saveOfflineQueue([]);
     await pullServerSnapshot(true);
   } else {
-    // Restore any tombstones saved in the offline queue across reloads
     for (const q of loadOfflineQueue()) {
       mergePendingTombstones(q.tombstones);
     }
@@ -668,6 +1004,8 @@ export async function startAuthenticatedCloudSync(
 /** Cleanly disconnect SSE and polling on logout (never deletes unsynced pending queue). */
 export function stopAuthenticatedCloudSync(): void {
   activeAuthToken = null;
+  syncedFingerprints = null;
+  lastSnapshotEtag = null;
   disconnectEventStream();
   stopPolling();
   clearRetryTimer();
@@ -692,7 +1030,6 @@ export function initCloudSync(): void {
     void startAuthenticatedCloudSync();
   }
 
-  // Listen to sibling browser tabs on the same device
   if (typeof BroadcastChannel !== 'undefined') {
     try {
       const ch = new BroadcastChannel(OPD_BROADCAST_CHANNEL);
@@ -709,7 +1046,7 @@ export function initCloudSync(): void {
   window.addEventListener('online', () => {
     void flushMutationQueue().then(() => {
       if (getCurrentToken()) {
-        void pullServerSnapshot(false);
+        void checkServerRevision(true);
         connectEventStream();
       }
     });
@@ -720,6 +1057,9 @@ export function initCloudSync(): void {
   });
 
   window.addEventListener('focus', () => {
+    const now = Date.now();
+    if (now - lastFocusCheckMs < FOCUS_CHECK_MIN_GAP_MS) return;
+    lastFocusCheckMs = now;
     if (getCurrentToken() && navigator.onLine && !pushing) {
       void checkServerRevision();
     }

@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../api';
-import { pullServerSnapshot } from '../../api/cloudSync';
+import { checkServerRevision, pullServerSnapshot } from '../../api/cloudSync';
 import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { integrationsClient } from '../../api/integrationsClient';
 import { labReportsClient } from '../../api/labReportsClient';
@@ -209,17 +209,15 @@ export function PatientPortalPage() {
     if (!session?.sessionToken) return;
     let active = true;
     const syncOnce = () => {
-      void pullServerSnapshot(false).then((updated) => {
+      if (document.visibilityState === 'hidden') return;
+      void checkServerRevision().then((updated) => {
         if (active && updated) setTick((t) => t + 1);
       });
     };
-    const onFocus = () => syncOnce();
-    const timer = window.setInterval(syncOnce, 20000);
-    window.addEventListener('focus', onFocus);
+    const timer = window.setInterval(syncOnce, 45_000);
     return () => {
       active = false;
       window.clearInterval(timer);
-      window.removeEventListener('focus', onFocus);
     };
   }, [session?.sessionToken]);
 

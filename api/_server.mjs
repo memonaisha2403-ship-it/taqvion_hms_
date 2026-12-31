@@ -1,90 +1,939 @@
 // server-api.ts
 import "dotenv/config";
-import crypto8 from "node:crypto";
-import fs2 from "node:fs";
+import crypto9 from "node:crypto";
+import fs3 from "node:fs";
 import path2 from "node:path";
 import express from "express";
 
 // server/pgStore.ts
+import crypto2 from "node:crypto";
+import fs from "node:fs";
+import tls from "node:tls";
 import pg from "pg";
 var { Pool } = pg;
+var metrics = {
+  queries: 0,
+  fullLoads: 0,
+  incrementalLoads: 0,
+  metaChecks: 0,
+  recordUpserts: 0,
+  recordDeletes: 0,
+  auxWrites: 0,
+  bytesReadEstimate: 0,
+  bytesWrittenEstimate: 0
+};
+function getPgMetrics() {
+  return { ...metrics };
+}
+function getRawConnectionEntry(env = process.env) {
+  const candidates = [
+    ["DATABASE_URL", env.DATABASE_URL],
+    ["POSTGRES_URL", env.POSTGRES_URL],
+    ["POSTGRES_PRISMA_URL", env.POSTGRES_PRISMA_URL],
+    ["NEON_DATABASE_URL", env.NEON_DATABASE_URL]
+  ];
+  for (const [sourceEnv, val] of candidates) {
+    const trimmed = typeof val === "string" ? val.trim() : "";
+    if (trimmed) return { url: trimmed, sourceEnv };
+  }
+  return { url: "", sourceEnv: "" };
+}
 function getConnectionString() {
-  return (process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL || process.env.NEON_DATABASE_URL || "").trim();
+  return getRawConnectionEntry().url;
+}
+var PG_BUNDLE_VERSION = "pgstore-tls-strict-v3";
+function getDeploymentVersion() {
+  const sha = (process.env.VERCEL_GIT_COMMIT_SHA || "").trim();
+  if (sha) return sha.slice(0, 12);
+  const dep = (process.env.VERCEL_DEPLOYMENT_ID || "").trim();
+  if (dep) return dep.slice(0, 16);
+  return "local";
+}
+function detectProvider(host) {
+  const h = host.toLowerCase();
+  if (!h) return "unconfigured";
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1") return "local";
+  if (h.includes("aivencloud.com")) return "aiven";
+  if (h.includes("neon.tech")) return "neon";
+  if (h.includes("supabase.co") || h.includes("supabase.com")) return "supabase";
+  if (h.includes("amazonaws.com") || h.includes(".rds.")) return "rds";
+  if (h.includes("render.com")) return "render";
+  return "postgresql";
+}
+function findConflictingEnvVars(selectedEnv, selectedHost, env) {
+  const keys = ["DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL", "NEON_DATABASE_URL"];
+  const conflicts = [];
+  for (const key of keys) {
+    if (key === selectedEnv) continue;
+    const raw = typeof env[key] === "string" ? env[key].trim() : "";
+    if (!raw) continue;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.hostname.toLowerCase() !== selectedHost.toLowerCase()) {
+        conflicts.push(key);
+      }
+    } catch {
+      conflicts.push(key);
+    }
+  }
+  return conflicts;
+}
+function normalizePemLineEndings(input) {
+  return input.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+}
+function extractCertBlocks(pem) {
+  const matches = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
+  return matches ? matches.map((b) => b.trim()) : [];
+}
+function validatePemWithNode(pem, format) {
+  const blocks = extractCertBlocks(pem);
+  if (blocks.length === 0) {
+    return { present: true, valid: false, format: "invalid", certCount: 0, errorCode: "CA_MISSING_PEM_MARKERS" };
+  }
+  const normalizedBundle = `${blocks.join("\n")}
+`;
+  let latestExpiry = "";
+  let fpPrefix = "";
+  try {
+    for (let i = 0; i < blocks.length; i += 1) {
+      const cert = new crypto2.X509Certificate(blocks[i]);
+      if (i === 0) {
+        latestExpiry = cert.validTo;
+        fpPrefix = cert.fingerprint256.slice(0, 23);
+      }
+    }
+  } catch {
+    return { present: true, valid: false, format: "invalid", certCount: blocks.length, errorCode: "CA_X509_PARSE_FAILED" };
+  }
+  try {
+    tls.createSecureContext({ ca: normalizedBundle });
+  } catch {
+    return { present: true, valid: false, format: "invalid", certCount: blocks.length, errorCode: "CA_SECURE_CONTEXT_FAILED" };
+  }
+  return {
+    present: true,
+    valid: true,
+    format,
+    pem: normalizedBundle,
+    certCount: blocks.length,
+    expiresAt: latestExpiry || void 0,
+    fingerprintPrefix: fpPrefix || void 0
+  };
+}
+function parseAndValidateCaCertificate(rawEnvCa, caFilePath) {
+  const raw = typeof rawEnvCa === "string" ? rawEnvCa : "";
+  if (raw.trim().length > 0) {
+    let candidate = raw.replace(/^\uFEFF/, "").trim();
+    let format = "raw_pem";
+    if (candidate.length >= 2 && (candidate.startsWith('"') && candidate.endsWith('"') || candidate.startsWith("'") && candidate.endsWith("'"))) {
+      candidate = candidate.slice(1, -1).trim();
+    }
+    if (!candidate.includes("\n") && (candidate.includes("\\n") || candidate.includes("\\r"))) {
+      candidate = candidate.replace(/\\\\r\\\\n/g, "\n").replace(/\\\\n/g, "\n").replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\r/g, "\n");
+      format = "escaped_pem";
+    } else if (candidate.includes("\\n") && !candidate.includes("-----BEGIN CERTIFICATE-----\n")) {
+      candidate = candidate.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n");
+      format = "escaped_pem";
+    }
+    candidate = normalizePemLineEndings(candidate);
+    if (candidate.includes("-----BEGIN CERTIFICATE-----")) {
+      return validatePemWithNode(candidate, format);
+    }
+    const compact = candidate.replace(/\s+/g, "");
+    if (/^[A-Za-z0-9+/=_-]+$/.test(compact) && compact.length >= 64) {
+      try {
+        const standardB64 = compact.replace(/-/g, "+").replace(/_/g, "/");
+        const padded = standardB64.length % 4 === 0 ? standardB64 : standardB64 + "=".repeat(4 - standardB64.length % 4);
+        const decoded = normalizePemLineEndings(Buffer.from(padded, "base64").toString("utf8"));
+        if (decoded.includes("-----BEGIN CERTIFICATE-----")) {
+          return validatePemWithNode(decoded, "base64_pem");
+        }
+      } catch {
+      }
+    }
+    return {
+      present: true,
+      valid: false,
+      format: "invalid",
+      certCount: 0,
+      errorCode: "CA_UNRECOGNIZED_FORMAT"
+    };
+  }
+  if (caFilePath && caFilePath.trim()) {
+    try {
+      const trimmed = caFilePath.trim();
+      if (fs.existsSync(trimmed)) {
+        const content = normalizePemLineEndings(fs.readFileSync(trimmed, "utf8"));
+        return validatePemWithNode(content, "file");
+      }
+      return {
+        present: true,
+        valid: false,
+        format: "invalid",
+        certCount: 0,
+        errorCode: "CA_FILE_NOT_FOUND"
+      };
+    } catch {
+      return {
+        present: true,
+        valid: false,
+        format: "invalid",
+        certCount: 0,
+        errorCode: "CA_FILE_UNREADABLE"
+      };
+    }
+  }
+  return { present: false, valid: false, format: "none", certCount: 0 };
+}
+function sanitizeConnectionErrorCode(err) {
+  if (!err) return "UNKNOWN_ERROR";
+  const e = err;
+  const code = typeof e.code === "string" && e.code.trim() ? e.code.trim().toUpperCase() : "";
+  if (code) return code;
+  const msg = typeof e.message === "string" ? e.message.toLowerCase() : "";
+  if (msg.includes("self-signed certificate in certificate chain")) return "SELF_SIGNED_CERT_IN_CHAIN";
+  if (msg.includes("self-signed certificate")) return "DEPTH_ZERO_SELF_SIGNED_CERT";
+  if (msg.includes("unable to verify the first certificate")) return "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+  if (msg.includes("unable to get local issuer certificate")) return "UNABLE_TO_GET_ISSUER_CERT_LOCALLY";
+  if (msg.includes("certificate has expired")) return "CERT_HAS_EXPIRED";
+  if (msg.includes("hostname/ip does not match")) return "ERR_TLS_CERT_ALTNAME_INVALID";
+  if (msg.includes("timeout")) return "CONNECTION_TIMEOUT";
+  if (msg.includes("password authentication failed")) return "28P01";
+  if (msg.includes("ca_")) return String(e.message).split(":")[0].trim().toUpperCase();
+  return "CONNECTION_ERROR";
+}
+function resolvePgConnectionConfig(rawUrl, env = process.env) {
+  const entry = rawUrl ? { url: rawUrl.trim(), sourceEnv: "DATABASE_URL" } : getRawConnectionEntry(env);
+  if (!entry.url) return null;
+  let parsed;
+  try {
+    parsed = new URL(entry.url);
+  } catch {
+    throw new Error("INVALID_DATABASE_URL: PostgreSQL connection URL could not be parsed.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  const port = parsed.port ? Number.parseInt(parsed.port, 10) : 5432;
+  const user = decodeURIComponent(parsed.username || "");
+  const password = decodeURIComponent(parsed.password || "");
+  const database = decodeURIComponent(parsed.pathname.replace(/^\/+/, "") || "postgres");
+  const querySslMode = (parsed.searchParams.get("sslmode") || "").trim().toLowerCase();
+  const querySslRootCert = (parsed.searchParams.get("sslrootcert") || "").trim();
+  const sslParams = ["ssl", "sslmode", "sslrootcert", "sslcert", "sslkey", "sslcrl", "sslnegotiation", "uselibpqcompat"];
+  const strippedUrlParams = [];
+  for (const param of sslParams) {
+    if (parsed.searchParams.has(param)) {
+      strippedUrlParams.push(param);
+      parsed.searchParams.delete(param);
+    }
+  }
+  const isLocalHost = host === "localhost" || host === "127.0.0.1" || host === "::1";
+  const envSslToggle = (env.DATABASE_SSL || "").trim().toLowerCase();
+  const envSslMode = (env.DATABASE_SSL_MODE || env.PGSSLMODE || "").trim().toLowerCase();
+  const requestedDisable = envSslToggle === "false" || envSslToggle === "0" || envSslMode === "disable" || querySslMode === "disable";
+  const fallbackCaFile = (env.PGSSLROOTCERT || "").trim() || (querySslRootCert && querySslRootCert.toLowerCase() !== "system" && fs.existsSync(querySslRootCert) ? querySslRootCert : void 0);
+  const caValidation = parseAndValidateCaCertificate(
+    env.DATABASE_SSL_CA,
+    fallbackCaFile
+  );
+  if (caValidation.present && !caValidation.valid && !isLocalHost) {
+    throw new Error(`CA_CERT_INVALID: DATABASE_SSL_CA failed validation (${caValidation.errorCode || "INVALID_PEM"}).`);
+  }
+  let sslMode = "verify-full";
+  let ssl;
+  if (requestedDisable && isLocalHost) {
+    sslMode = "disable";
+    ssl = false;
+  } else if (!querySslMode && !envSslMode && isLocalHost && !caValidation.present) {
+    sslMode = "disable";
+    ssl = false;
+  } else if ((envSslMode || querySslMode) === "verify-ca") {
+    sslMode = "verify-ca";
+    ssl = caValidation.valid && caValidation.pem ? { ca: caValidation.pem, rejectUnauthorized: true, checkServerIdentity: () => void 0 } : { rejectUnauthorized: true, checkServerIdentity: () => void 0 };
+  } else if ((envSslMode || querySslMode) === "require") {
+    sslMode = "require";
+    ssl = caValidation.valid && caValidation.pem ? { ca: caValidation.pem, rejectUnauthorized: true } : { rejectUnauthorized: true };
+  } else {
+    sslMode = "verify-full";
+    ssl = caValidation.valid && caValidation.pem ? { ca: caValidation.pem, rejectUnauthorized: true } : { rejectUnauthorized: true };
+  }
+  const provider = detectProvider(host);
+  const conflictingEnvVars = findConflictingEnvVars(entry.sourceEnv, host, env);
+  return {
+    connectionString: parsed.toString(),
+    host,
+    port: Number.isFinite(port) && port > 0 ? port : 5432,
+    user,
+    password,
+    database,
+    ssl,
+    sslMode,
+    hasCustomCa: caValidation.valid,
+    caValidation,
+    sourceEnv: entry.sourceEnv,
+    provider,
+    conflictingEnvVars,
+    strippedUrlParams
+  };
+}
+function getPgSafeDiagnostics(err, env = process.env) {
+  const entry = getRawConnectionEntry(env);
+  const caCheck = parseAndValidateCaCertificate(env.DATABASE_SSL_CA, env.PGSSLROOTCERT || void 0);
+  const base12 = {
+    provider: "unconfigured",
+    sourceEnv: entry.sourceEnv || "none",
+    conflictingEnvVars: [],
+    strippedUrlParams: [],
+    caPresent: caCheck.present,
+    caPemValid: caCheck.valid,
+    caFormat: caCheck.format,
+    caCertCount: caCheck.certCount,
+    caErrorCode: caCheck.errorCode ?? null,
+    caExpiresAt: caCheck.expiresAt ?? null,
+    tlsVerificationEnabled: false,
+    sslMode: "none",
+    errorCode: err ? sanitizeConnectionErrorCode(err) : null,
+    deploymentVersion: getDeploymentVersion(),
+    pgBundleVersion: PG_BUNDLE_VERSION
+  };
+  if (!entry.url) return base12;
+  try {
+    const cfg = resolvePgConnectionConfig(void 0, env);
+    if (!cfg) return base12;
+    return {
+      ...base12,
+      provider: cfg.provider,
+      sourceEnv: cfg.sourceEnv,
+      conflictingEnvVars: cfg.conflictingEnvVars,
+      strippedUrlParams: cfg.strippedUrlParams,
+      caPresent: cfg.caValidation.present,
+      caPemValid: cfg.caValidation.valid,
+      caFormat: cfg.caValidation.format,
+      caCertCount: cfg.caValidation.certCount,
+      caErrorCode: cfg.caValidation.errorCode ?? null,
+      caExpiresAt: cfg.caValidation.expiresAt ?? null,
+      tlsVerificationEnabled: Boolean(cfg.ssl && typeof cfg.ssl === "object" && cfg.ssl.rejectUnauthorized === true),
+      sslMode: cfg.sslMode,
+      errorCode: err ? sanitizeConnectionErrorCode(err) : null
+    };
+  } catch (resolveErr) {
+    try {
+      const parsed = new URL(entry.url);
+      const host = parsed.hostname.toLowerCase();
+      base12.provider = detectProvider(host);
+      base12.conflictingEnvVars = findConflictingEnvVars(entry.sourceEnv, host, env);
+    } catch {
+      base12.errorCode = base12.errorCode || "INVALID_DATABASE_URL";
+    }
+    base12.errorCode = base12.errorCode || sanitizeConnectionErrorCode(resolveErr);
+    return base12;
+  }
 }
 var pool = null;
-var poolConnStr = "";
+var poolKey = "";
 var schemaReady = false;
+var warnedMissingRemoteCa = false;
 function isPgEnabled() {
   return Boolean(getConnectionString());
 }
 function getPool() {
-  const conn = getConnectionString();
-  if (!pool || poolConnStr !== conn) {
-    poolConnStr = conn;
-    schemaReady = false;
-    const isLocal = conn.includes("localhost") || conn.includes("127.0.0.1") || conn.includes("sslmode=disable");
-    try {
-      pool = new Pool({
-        connectionString: conn,
-        max: 3,
-        idleTimeoutMillis: 1e4,
-        connectionTimeoutMillis: 1e4,
-        ssl: isLocal ? false : { rejectUnauthorized: false }
+  const cfg = resolvePgConnectionConfig();
+  if (!cfg) {
+    throw new Error("PostgreSQL connection URL is not configured.");
+  }
+  const cacheKey = JSON.stringify({
+    h: cfg.host,
+    p: cfg.port,
+    d: cfg.database,
+    u: cfg.user,
+    s: cfg.sslMode,
+    ca: cfg.caValidation.fingerprintPrefix || ""
+  });
+  if (!pool || poolKey !== cacheKey) {
+    if (pool) {
+      void pool.end().catch(() => {
       });
-    } catch {
-      console.warn("[taqvion] PostgreSQL not connected \u2014 mock active");
-      pool = {
-        query: async () => ({ rows: [] }),
-        connect: async () => ({
-          query: async () => ({ rows: [] }),
-          release: () => {
-          }
-        })
-      };
     }
+    poolKey = cacheKey;
+    schemaReady = false;
+    if (cfg.ssl && typeof cfg.ssl === "object" && !cfg.hasCustomCa && cfg.provider === "aiven" && !warnedMissingRemoteCa) {
+      warnedMissingRemoteCa = true;
+      console.warn("[taqvion] Aiven PostgreSQL detected without a valid DATABASE_SSL_CA. Strict TLS verification remains enabled.");
+    }
+    const defaultMax = process.env.VERCEL ? 2 : 5;
+    const configuredMax = Number(process.env.PG_POOL_MAX);
+    const max = Number.isFinite(configuredMax) && configuredMax >= 1 && configuredMax <= 20 ? configuredMax : defaultMax;
+    const created = new Pool({
+      host: cfg.host,
+      port: cfg.port,
+      user: cfg.user,
+      password: cfg.password,
+      database: cfg.database,
+      ssl: cfg.ssl,
+      max,
+      min: 0,
+      idleTimeoutMillis: 15e3,
+      connectionTimeoutMillis: 1e4,
+      statement_timeout: 15e3,
+      application_name: "taqvion-hms"
+    });
+    created.on("error", (err) => {
+      console.error("[taqvion] idle PostgreSQL client error:", sanitizeConnectionErrorCode(err));
+    });
+    pool = created;
   }
   return pool;
+}
+async function checkPgHealth() {
+  if (!isPgEnabled()) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      diagnostics: getPgSafeDiagnostics(),
+      error: "DATABASE_URL not configured."
+    };
+  }
+  const started = Date.now();
+  try {
+    const cfg = resolvePgConnectionConfig();
+    if (!cfg) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        diagnostics: getPgSafeDiagnostics(),
+        error: "DATABASE_URL not configured."
+      };
+    }
+    const p = getPool();
+    metrics.queries += 1;
+    await p.query("SELECT 1 AS ok");
+    return {
+      ok: true,
+      latencyMs: Date.now() - started,
+      host: cfg.host,
+      database: cfg.database,
+      sslMode: cfg.sslMode,
+      hasCustomCa: cfg.hasCustomCa,
+      sourceEnv: cfg.sourceEnv,
+      diagnostics: getPgSafeDiagnostics()
+    };
+  } catch (err) {
+    const diag = getPgSafeDiagnostics(err);
+    return {
+      ok: false,
+      latencyMs: Date.now() - started,
+      diagnostics: diag,
+      error: diag.errorCode || "Unable to reach PostgreSQL database."
+    };
+  }
 }
 async function ensureSchema() {
   if (schemaReady) return;
   const p = getPool();
+  metrics.queries += 1;
   await p.query(`
     CREATE TABLE IF NOT EXISTS taqvion_hms_kv (
       key TEXT PRIMARY KEY,
       value JSONB NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
+    );
+
+    CREATE TABLE IF NOT EXISTS taqvion_hms_meta (
+      id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+      revision BIGINT NOT NULL DEFAULT 1,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      schema_version INT NOT NULL DEFAULT 11,
+      audit_sequence BIGINT NOT NULL DEFAULT 0,
+      meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      creds_updated_at TIMESTAMPTZ,
+      integrations_updated_at TIMESTAMPTZ,
+      otp_updated_at TIMESTAMPTZ,
+      demo_access_updated_at TIMESTAMPTZ
+    );
+
+    CREATE TABLE IF NOT EXISTS taqvion_hms_records (
+      collection TEXT NOT NULL,
+      id TEXT NOT NULL,
+      tenant_id TEXT,
+      revision BIGINT NOT NULL DEFAULT 1,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      deleted_at TEXT,
+      payload JSONB NOT NULL,
+      PRIMARY KEY (collection, id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_revision
+      ON taqvion_hms_records (revision);
+
+    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_tenant_revision
+      ON taqvion_hms_records (tenant_id, revision);
+
+    CREATE INDEX IF NOT EXISTS idx_taqvion_hms_records_collection_revision
+      ON taqvion_hms_records (collection, revision);
   `);
   schemaReady = true;
+}
+function estimateBytes(val) {
+  if (val === null || val === void 0) return 0;
+  try {
+    return Buffer.byteLength(typeof val === "string" ? val : JSON.stringify(val), "utf8");
+  } catch {
+    return 0;
+  }
+}
+function extractArrayRecordsForPg(db) {
+  const out = [];
+  for (const [collection, value] of Object.entries(db)) {
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
+      if (!id) continue;
+      const tenantId = collection === "tenants" ? id : typeof rec.tenantId === "string" && rec.tenantId.trim() ? rec.tenantId.trim() : null;
+      const deletedAt = typeof rec.deletedAt === "string" && rec.deletedAt.trim() ? rec.deletedAt : null;
+      out.push({ collection, id, tenantId, deletedAt, payload: rec });
+    }
+  }
+  return out;
+}
+async function batchUpsertRecords(client, records, revision) {
+  if (records.length === 0) return 0;
+  const CHUNK_SIZE = 100;
+  let bytes = 0;
+  const deduped = /* @__PURE__ */ new Map();
+  for (const rec of records) {
+    deduped.set(`${rec.collection}\0${rec.id}`, rec);
+  }
+  const uniqueRecords = [...deduped.values()];
+  for (let i = 0; i < uniqueRecords.length; i += CHUNK_SIZE) {
+    const chunk = uniqueRecords.slice(i, i + CHUNK_SIZE);
+    const params = [];
+    const tuples = [];
+    for (let j = 0; j < chunk.length; j += 1) {
+      const rec = chunk[j];
+      const base12 = j * 6;
+      const jsonStr = JSON.stringify(rec.payload);
+      bytes += Buffer.byteLength(jsonStr, "utf8") + rec.collection.length + rec.id.length;
+      tuples.push(`($${base12 + 1}, $${base12 + 2}, $${base12 + 3}, $${base12 + 4}::bigint, NOW(), $${base12 + 5}, $${base12 + 6}::jsonb)`);
+      params.push(rec.collection, rec.id, rec.tenantId, revision, rec.deletedAt, jsonStr);
+    }
+    metrics.queries += 1;
+    await client.query(
+      `INSERT INTO taqvion_hms_records (collection, id, tenant_id, revision, updated_at, deleted_at, payload)
+       VALUES ${tuples.join(", ")}
+       ON CONFLICT (collection, id)
+       DO UPDATE SET
+         tenant_id = EXCLUDED.tenant_id,
+         revision = EXCLUDED.revision,
+         updated_at = NOW(),
+         deleted_at = EXCLUDED.deleted_at,
+         payload = EXCLUDED.payload`,
+      params
+    );
+  }
+  metrics.recordUpserts += uniqueRecords.length;
+  metrics.bytesWrittenEstimate += bytes;
+  return bytes;
+}
+async function batchDeleteRecords(client, deletes) {
+  if (deletes.length === 0) return 0;
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < deletes.length; i += CHUNK_SIZE) {
+    const chunk = deletes.slice(i, i + CHUNK_SIZE);
+    const params = [];
+    const tuples = [];
+    for (let j = 0; j < chunk.length; j += 1) {
+      const base12 = j * 2;
+      tuples.push(`($${base12 + 1}, $${base12 + 2})`);
+      params.push(chunk[j].collection, chunk[j].id);
+    }
+    metrics.queries += 1;
+    await client.query(
+      `DELETE FROM taqvion_hms_records
+       WHERE (collection, id) IN (${tuples.join(", ")})`,
+      params
+    );
+  }
+  metrics.recordDeletes += deletes.length;
+  return deletes.length;
+}
+function reconstructDbFromRows(schemaVersion, auditSequence, rows) {
+  const db = {
+    schemaVersion,
+    auditSequence
+  };
+  const recordRevisions2 = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    if (!Array.isArray(db[row.collection])) {
+      db[row.collection] = [];
+    }
+    db[row.collection].push(row.payload);
+    let colMap = recordRevisions2.get(row.collection);
+    if (!colMap) {
+      colMap = /* @__PURE__ */ new Map();
+      recordRevisions2.set(row.collection, colMap);
+    }
+    const rev = Number(row.revision) || 1;
+    colMap.set(row.id, rev);
+  }
+  return { db, recordRevisions: recordRevisions2 };
 }
 async function getPgMetaRevision() {
   if (!isPgEnabled()) return null;
   await ensureSchema();
+  metrics.queries += 1;
+  metrics.metaChecks += 1;
   const res = await getPool().query(
+    `SELECT revision, updated_at::text AS updated_at,
+            creds_updated_at::text AS creds_updated_at,
+            integrations_updated_at::text AS integrations_updated_at,
+            otp_updated_at::text AS otp_updated_at,
+            demo_access_updated_at::text AS demo_access_updated_at
+     FROM taqvion_hms_meta
+     WHERE id = 1`
+  );
+  if (res.rows.length > 0) {
+    const r = res.rows[0];
+    metrics.bytesReadEstimate += 180;
+    return {
+      revision: Number(r.revision) || 0,
+      updatedAt: r.updated_at ?? null,
+      credsUpdatedAt: r.creds_updated_at ?? null,
+      integrationsUpdatedAt: r.integrations_updated_at ?? null,
+      otpUpdatedAt: r.otp_updated_at ?? null,
+      demoAccessUpdatedAt: r.demo_access_updated_at ?? null
+    };
+  }
+  metrics.queries += 1;
+  const legacyRes = await getPool().query(
     `SELECT key, (value->>'revision')::int AS revision, updated_at::text AS updated_at
      FROM taqvion_hms_kv
-     WHERE key IN ('meta', 'creds', 'demo_access')`
+     WHERE key IN ('meta', 'creds', 'integrations', 'otp_state', 'demo_access')`
   );
-  if (res.rows.length === 0) return null;
+  if (legacyRes.rows.length === 0) return null;
   let revision = 0;
+  let updatedAt = null;
   let credsUpdatedAt = null;
+  let integrationsUpdatedAt = null;
+  let otpUpdatedAt = null;
   let demoAccessUpdatedAt = null;
-  for (const row of res.rows) {
-    if (row.key === "meta" && typeof row.revision === "number") {
-      revision = row.revision;
-    }
-    if (row.key === "creds") {
+  for (const row of legacyRes.rows) {
+    if (row.key === "meta") {
+      revision = typeof row.revision === "number" ? row.revision : 0;
+      updatedAt = row.updated_at;
+    } else if (row.key === "creds") {
       credsUpdatedAt = row.updated_at;
-    }
-    if (row.key === "demo_access") {
+    } else if (row.key === "integrations") {
+      integrationsUpdatedAt = row.updated_at;
+    } else if (row.key === "otp_state") {
+      otpUpdatedAt = row.updated_at;
+    } else if (row.key === "demo_access") {
       demoAccessUpdatedAt = row.updated_at;
     }
   }
-  return { revision, credsUpdatedAt, demoAccessUpdatedAt };
+  return { revision, updatedAt, credsUpdatedAt, integrationsUpdatedAt, otpUpdatedAt, demoAccessUpdatedAt };
+}
+async function loadPgInitialState() {
+  if (!isPgEnabled()) return null;
+  await ensureSchema();
+  const p = getPool();
+  metrics.queries += 1;
+  const metaRes = await p.query(
+    `SELECT revision, updated_at::text AS updated_at, schema_version, audit_sequence, meta_json,
+            creds_updated_at::text AS creds_updated_at,
+            integrations_updated_at::text AS integrations_updated_at,
+            otp_updated_at::text AS otp_updated_at,
+            demo_access_updated_at::text AS demo_access_updated_at
+     FROM taqvion_hms_meta
+     WHERE id = 1`
+  );
+  if (metaRes.rows.length > 0) {
+    const m = metaRes.rows[0];
+    metrics.fullLoads += 1;
+    metrics.queries += 2;
+    const [recRes, auxRes] = await Promise.all([
+      p.query(
+        `SELECT collection, id, revision, payload
+         FROM taqvion_hms_records
+         ORDER BY collection ASC, revision ASC`
+      ),
+      p.query(
+        `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('creds', 'integrations', 'otp_state', 'demo_access')`
+      )
+    ]);
+    const { db, recordRevisions: recordRevisions3 } = reconstructDbFromRows(
+      Number(m.schema_version) || 11,
+      Number(m.audit_sequence) || 0,
+      recRes.rows
+    );
+    let creds = {};
+    let integrations = {};
+    let otp_state = {};
+    let demo_access;
+    for (const row of auxRes.rows) {
+      metrics.bytesReadEstimate += estimateBytes(row.value);
+      if (row.key === "creds" && row.value && typeof row.value === "object") {
+        creds = row.value;
+      } else if (row.key === "integrations" && row.value && typeof row.value === "object") {
+        integrations = row.value;
+      } else if (row.key === "otp_state" && row.value && typeof row.value === "object") {
+        otp_state = row.value;
+      } else if (row.key === "demo_access" && row.value && typeof row.value === "object") {
+        demo_access = row.value;
+      }
+    }
+    metrics.bytesReadEstimate += estimateBytes(recRes.rows);
+    const metaObj = m.meta_json && typeof m.meta_json === "object" ? m.meta_json : {};
+    return {
+      mode: "normalized",
+      db,
+      meta: { ...metaObj, revision: Number(m.revision) || 1, updatedAt: m.updated_at },
+      creds,
+      integrations,
+      otp_state,
+      demo_access,
+      recordRevisions: recordRevisions3,
+      metaState: {
+        revision: Number(m.revision) || 1,
+        updatedAt: m.updated_at,
+        schemaVersion: Number(m.schema_version) || 11,
+        auditSequence: Number(m.audit_sequence) || 0,
+        meta: metaObj,
+        credsUpdatedAt: m.creds_updated_at ?? null,
+        integrationsUpdatedAt: m.integrations_updated_at ?? null,
+        otpUpdatedAt: m.otp_updated_at ?? null,
+        demoAccessUpdatedAt: m.demo_access_updated_at ?? null
+      }
+    };
+  }
+  const legacy = await loadPgBundle();
+  if (!legacy || !legacy.db || typeof legacy.db !== "object") {
+    return null;
+  }
+  const legacyDb = legacy.db;
+  const legacyMeta = legacy.meta && typeof legacy.meta === "object" ? legacy.meta : {};
+  const initialRev = Math.max(1, Number(legacyMeta.revision) || 1);
+  const schemaVersion = Number(legacyDb.schemaVersion) || 11;
+  const auditSequence = Number(legacyDb.auditSequence) || 0;
+  const records = extractArrayRecordsForPg(legacyDb);
+  const client = await p.connect();
+  let metaState;
+  const recordRevisions2 = /* @__PURE__ */ new Map();
+  try {
+    await client.query("BEGIN");
+    await batchUpsertRecords(client, records, initialRev);
+    metrics.queries += 1;
+    const upsertMeta = await client.query(
+      `INSERT INTO taqvion_hms_meta (
+         id, revision, updated_at, schema_version, audit_sequence, meta_json,
+         creds_updated_at, integrations_updated_at, otp_updated_at, demo_access_updated_at
+       )
+       VALUES (1, $1::bigint, NOW(), $2, $3::bigint, $4::jsonb, NOW(), NOW(), NOW(), NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         revision = GREATEST(taqvion_hms_meta.revision, EXCLUDED.revision)
+       RETURNING updated_at::text AS updated_at,
+                 creds_updated_at::text AS creds_updated_at,
+                 integrations_updated_at::text AS integrations_updated_at,
+                 otp_updated_at::text AS otp_updated_at,
+                 demo_access_updated_at::text AS demo_access_updated_at`,
+      [initialRev, schemaVersion, auditSequence, JSON.stringify(legacyMeta)]
+    );
+    await client.query("COMMIT");
+    const row = upsertMeta.rows[0];
+    metaState = {
+      revision: initialRev,
+      updatedAt: row?.updated_at ?? (/* @__PURE__ */ new Date()).toISOString(),
+      schemaVersion,
+      auditSequence,
+      meta: legacyMeta,
+      credsUpdatedAt: row?.creds_updated_at ?? null,
+      integrationsUpdatedAt: row?.integrations_updated_at ?? null,
+      otpUpdatedAt: row?.otp_updated_at ?? null,
+      demoAccessUpdatedAt: row?.demo_access_updated_at ?? null
+    };
+    for (const r of records) {
+      let colMap = recordRevisions2.get(r.collection);
+      if (!colMap) {
+        colMap = /* @__PURE__ */ new Map();
+        recordRevisions2.set(r.collection, colMap);
+      }
+      colMap.set(r.id, initialRev);
+    }
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+  return {
+    mode: "migrated_from_kv",
+    db: legacyDb,
+    meta: { ...legacyMeta, revision: metaState.revision, updatedAt: metaState.updatedAt },
+    creds: legacy.creds || {},
+    integrations: legacy.integrations || {},
+    otp_state: legacy.otp_state || {},
+    demo_access: legacy.demo_access,
+    recordRevisions: recordRevisions2,
+    metaState
+  };
+}
+async function loadPgChangesSince(sinceRevision) {
+  if (!isPgEnabled()) return null;
+  await ensureSchema();
+  const p = getPool();
+  metrics.incrementalLoads += 1;
+  metrics.queries += 2;
+  const [metaRes, recRes] = await Promise.all([
+    p.query(
+      `SELECT revision, updated_at::text AS updated_at, audit_sequence, meta_json,
+              creds_updated_at::text AS creds_updated_at,
+              integrations_updated_at::text AS integrations_updated_at,
+              otp_updated_at::text AS otp_updated_at,
+              demo_access_updated_at::text AS demo_access_updated_at
+       FROM taqvion_hms_meta WHERE id = 1`
+    ),
+    p.query(
+      `SELECT collection, id, tenant_id, revision, deleted_at, payload
+       FROM taqvion_hms_records
+       WHERE revision > $1::bigint
+       ORDER BY revision ASC`,
+      [sinceRevision]
+    )
+  ]);
+  if (metaRes.rows.length === 0) return null;
+  const m = metaRes.rows[0];
+  metrics.bytesReadEstimate += estimateBytes(m.meta_json) + estimateBytes(recRes.rows);
+  return {
+    revision: Number(m.revision) || 0,
+    updatedAt: m.updated_at,
+    auditSequence: Number(m.audit_sequence) || 0,
+    meta: m.meta_json && typeof m.meta_json === "object" ? m.meta_json : {},
+    records: recRes.rows.map((r) => ({
+      collection: r.collection,
+      id: r.id,
+      tenantId: r.tenant_id,
+      revision: Number(r.revision) || 0,
+      deletedAt: r.deleted_at,
+      payload: r.payload
+    })),
+    credsUpdatedAt: m.creds_updated_at ?? null,
+    integrationsUpdatedAt: m.integrations_updated_at ?? null,
+    otpUpdatedAt: m.otp_updated_at ?? null,
+    demoAccessUpdatedAt: m.demo_access_updated_at ?? null
+  };
+}
+async function loadPgAuxKey(key) {
+  if (!isPgEnabled()) return null;
+  await ensureSchema();
+  metrics.queries += 1;
+  const res = await getPool().query(
+    `SELECT value, updated_at::text AS updated_at FROM taqvion_hms_kv WHERE key = $1`,
+    [key]
+  );
+  if (res.rows.length === 0) return null;
+  metrics.bytesReadEstimate += estimateBytes(res.rows[0].value);
+  return { value: res.rows[0].value, updatedAt: res.rows[0].updated_at ?? null };
+}
+async function savePgIncremental(params) {
+  if (!isPgEnabled()) {
+    throw new Error("PostgreSQL connection URL is not configured.");
+  }
+  await ensureSchema();
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    metrics.queries += 1;
+    const locked = await client.query(
+      `SELECT revision FROM taqvion_hms_meta WHERE id = 1 FOR UPDATE`
+    );
+    const dbRev = locked.rows.length > 0 ? Number(locked.rows[0].revision) || 0 : 0;
+    const effectiveRevision = Math.max(params.revision, dbRev + (params.upserts.length > 0 || params.deletes.length > 0 ? 1 : 0));
+    let bytesWritten = 0;
+    bytesWritten += await batchUpsertRecords(client, params.upserts, effectiveRevision);
+    await batchDeleteRecords(client, params.deletes);
+    const touchedKeys = /* @__PURE__ */ new Set();
+    for (const entry of params.auxEntries) {
+      touchedKeys.add(entry.key);
+      const serialized = JSON.stringify(entry.value);
+      bytesWritten += Buffer.byteLength(serialized, "utf8");
+      metrics.queries += 1;
+      metrics.auxWrites += 1;
+      await client.query(
+        `INSERT INTO taqvion_hms_kv (key, value, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (key)
+         DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [entry.key, serialized]
+      );
+    }
+    const metaJson = JSON.stringify({ ...params.meta, revision: effectiveRevision });
+    bytesWritten += Buffer.byteLength(metaJson, "utf8");
+    metrics.queries += 1;
+    const metaOut = await client.query(
+      `INSERT INTO taqvion_hms_meta (
+         id, revision, updated_at, schema_version, audit_sequence, meta_json,
+         creds_updated_at, integrations_updated_at, otp_updated_at, demo_access_updated_at
+       )
+       VALUES (
+         1, $1::bigint, NOW(), $2, $3::bigint, $4::jsonb,
+         CASE WHEN $5::boolean THEN NOW() ELSE NULL END,
+         CASE WHEN $6::boolean THEN NOW() ELSE NULL END,
+         CASE WHEN $7::boolean THEN NOW() ELSE NULL END,
+         CASE WHEN $8::boolean THEN NOW() ELSE NULL END
+       )
+       ON CONFLICT (id)
+       DO UPDATE SET
+         revision = GREATEST(taqvion_hms_meta.revision, EXCLUDED.revision),
+         updated_at = NOW(),
+         schema_version = EXCLUDED.schema_version,
+         audit_sequence = GREATEST(taqvion_hms_meta.audit_sequence, EXCLUDED.audit_sequence),
+         meta_json = EXCLUDED.meta_json,
+         creds_updated_at = CASE WHEN $5::boolean THEN NOW() ELSE taqvion_hms_meta.creds_updated_at END,
+         integrations_updated_at = CASE WHEN $6::boolean THEN NOW() ELSE taqvion_hms_meta.integrations_updated_at END,
+         otp_updated_at = CASE WHEN $7::boolean THEN NOW() ELSE taqvion_hms_meta.otp_updated_at END,
+         demo_access_updated_at = CASE WHEN $8::boolean THEN NOW() ELSE taqvion_hms_meta.demo_access_updated_at END
+       RETURNING updated_at::text AS updated_at,
+                 creds_updated_at::text AS creds_updated_at,
+                 integrations_updated_at::text AS integrations_updated_at,
+                 otp_updated_at::text AS otp_updated_at,
+                 demo_access_updated_at::text AS demo_access_updated_at`,
+      [
+        effectiveRevision,
+        params.schemaVersion,
+        params.auditSequence,
+        metaJson,
+        touchedKeys.has("creds"),
+        touchedKeys.has("integrations"),
+        touchedKeys.has("otp_state"),
+        touchedKeys.has("demo_access")
+      ]
+    );
+    await client.query("COMMIT");
+    metrics.bytesWrittenEstimate += bytesWritten;
+    const row = metaOut.rows[0];
+    return {
+      revision: effectiveRevision,
+      updatedAt: row?.updated_at ?? (/* @__PURE__ */ new Date()).toISOString(),
+      credsUpdatedAt: row?.creds_updated_at ?? null,
+      integrationsUpdatedAt: row?.integrations_updated_at ?? null,
+      otpUpdatedAt: row?.otp_updated_at ?? null,
+      demoAccessUpdatedAt: row?.demo_access_updated_at ?? null,
+      upsertCount: params.upserts.length,
+      deleteCount: params.deletes.length,
+      bytesWritten
+    };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 async function loadPgBundle() {
   if (!isPgEnabled()) return null;
   await ensureSchema();
+  metrics.queries += 1;
+  metrics.fullLoads += 1;
   const res = await getPool().query(
     `SELECT key, value FROM taqvion_hms_kv WHERE key IN ('db', 'creds', 'meta', 'integrations', 'otp_state', 'demo_access')`
   );
@@ -96,6 +945,7 @@ async function loadPgBundle() {
   let otp_state = {};
   let demo_access;
   for (const row of res.rows) {
+    metrics.bytesReadEstimate += estimateBytes(row.value);
     if (row.key === "db") db = row.value;
     if (row.key === "creds" && row.value && typeof row.value === "object") {
       creds = row.value;
@@ -120,6 +970,7 @@ async function loadOrCreatePgSecret(key, generatedValue) {
   if (!isPgEnabled()) return generatedValue;
   await ensureSchema();
   const p = getPool();
+  metrics.queries += 2;
   await p.query(
     `INSERT INTO taqvion_hms_kv (key, value, updated_at)
      VALUES ($1, $2::jsonb, NOW())
@@ -131,29 +982,6 @@ async function loadOrCreatePgSecret(key, generatedValue) {
     [key]
   );
   return res.rows[0]?.value?.secret || generatedValue;
-}
-async function savePgEntries(entries) {
-  if (!isPgEnabled() || entries.length === 0) return;
-  await ensureSchema();
-  const client = await getPool().connect();
-  try {
-    await client.query("BEGIN");
-    for (const entry of entries) {
-      await client.query(
-        `INSERT INTO taqvion_hms_kv (key, value, updated_at)
-         VALUES ($1, $2::jsonb, NOW())
-         ON CONFLICT (key)
-         DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-        [entry.key, JSON.stringify(entry.value)]
-      );
-    }
-    await client.query("COMMIT");
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
 }
 
 // server/aiService.ts
@@ -1688,8 +2516,8 @@ async function verifyAbdmSandboxSession() {
 }
 
 // server/demoAccess.ts
-import crypto2 from "node:crypto";
-import fs from "node:fs";
+import crypto3 from "node:crypto";
+import fs2 from "node:fs";
 import path from "node:path";
 
 // src/data/demoPanels.ts
@@ -2079,11 +2907,11 @@ function generateSecurePasswordServer(length = 14) {
   const digits = "23456789";
   const symbols = "!@#$%&*?";
   const all = upper + lower + digits + symbols;
-  const pick = (pool2) => pool2[crypto2.randomInt(pool2.length)];
+  const pick = (pool2) => pool2[crypto3.randomInt(pool2.length)];
   const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
   while (chars.length < length) chars.push(pick(all));
   for (let i = chars.length - 1; i > 0; i--) {
-    const j = crypto2.randomInt(i + 1);
+    const j = crypto3.randomInt(i + 1);
     [chars[i], chars[j]] = [chars[j], chars[i]];
   }
   return chars.join("");
@@ -2198,8 +3026,8 @@ function createDemoAccessController(deps) {
   const accountFailState = /* @__PURE__ */ new Map();
   const loadState = () => {
     try {
-      if (fs.existsSync(storeFile)) {
-        const raw = JSON.parse(fs.readFileSync(storeFile, "utf8"));
+      if (fs2.existsSync(storeFile)) {
+        const raw = JSON.parse(fs2.readFileSync(storeFile, "utf8"));
         state = {
           accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
           sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
@@ -2217,7 +3045,7 @@ function createDemoAccessController(deps) {
   const addAudit = (entry) => {
     state.auditLogs.unshift({
       ...entry,
-      id: `daud-${crypto2.randomBytes(6).toString("hex")}`,
+      id: `daud-${crypto3.randomBytes(6).toString("hex")}`,
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
     if (state.auditLogs.length > MAX_AUDIT_LOGS) {
@@ -2292,7 +3120,7 @@ function createDemoAccessController(deps) {
   const getIpKey = (req) => {
     const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
     const raw = fwd || req.ip || req.socket?.remoteAddress || "unknown";
-    return crypto2.createHash("sha256").update(`demo-ip:${raw}`).digest("hex").slice(0, 24);
+    return crypto3.createHash("sha256").update(`demo-ip:${raw}`).digest("hex").slice(0, 24);
   };
   const checkIpRateLimit = (ipKey) => {
     const now = Date.now();
@@ -2492,7 +3320,7 @@ function createDemoAccessController(deps) {
       const activePanelId = account.allowedPanels[0];
       const maxAccountTtl = account.expiresAt ? Math.max(60, Math.floor((Date.parse(account.expiresAt) - nowMs) / 1e3)) : SESSION_MAX_TTL_SECONDS;
       const ttlSeconds = Math.min(SESSION_MAX_TTL_SECONDS, maxAccountTtl);
-      const sessionId = `dsess-${crypto2.randomUUID()}`;
+      const sessionId = `dsess-${crypto3.randomUUID()}`;
       const { token, jti, exp } = deps.signToken(
         {
           kind: "demo_access",
@@ -2783,7 +3611,7 @@ function createDemoAccessController(deps) {
       const { salt, hash } = deps.hashPasswordScrypt(plainPassword);
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       const account = {
-        id: `dacc-${crypto2.randomBytes(6).toString("hex")}`,
+        id: `dacc-${crypto3.randomBytes(6).toString("hex")}`,
         clientName,
         organizationName,
         email,
@@ -3068,7 +3896,7 @@ function createDemoAccessController(deps) {
 }
 
 // server/patientFeedback.ts
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 var VALID_CATEGORIES = /* @__PURE__ */ new Set([
   "Billing",
   "Clinical Care",
@@ -3197,7 +4025,7 @@ function createPatientFeedbackTicket(params) {
   const slaHours = rating <= 2 ? 24 : 72;
   const slaDeadlineAt = new Date(Date.parse(ts) + slaHours * 36e5).toISOString();
   const ticket = {
-    id: requestedId || `grv-${crypto3.randomUUID()}`,
+    id: requestedId || `grv-${crypto4.randomUUID()}`,
     tenantId,
     hospitalId,
     branchId: patient.branchId,
@@ -3229,7 +4057,7 @@ function createPatientFeedbackTicket(params) {
 }
 
 // server/tenantProvision.ts
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 
 // src/api/permissions.ts
 var PERMISSION_RESOURCES = [
@@ -4090,7 +4918,7 @@ function provisionTenantAtomic(deps, body) {
     return { ok: false, status: 409, code: "DUPLICATE_REG", message: `Registration number "${registrationNumber}" is already registered.` };
   }
   const ts = (/* @__PURE__ */ new Date()).toISOString();
-  const shortId = crypto4.randomUUID().slice(0, 8);
+  const shortId = crypto5.randomUUID().slice(0, 8);
   const tenantId = `ten-${hospitalCode.toLowerCase()}-${shortId}`;
   const hospitalId = `hosp-${hospitalCode.toLowerCase()}-${shortId}`;
   const branchId = `br-${branchCode.toLowerCase()}-${shortId}`;
@@ -4712,7 +5540,7 @@ function validateFhirR4Bundle(bundle) {
 }
 
 // server/smsOtp.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 var MAX_STORED_CHALLENGES = 1e3;
 var ALLOWED_LOG_META_KEYS = /* @__PURE__ */ new Set([
   "provider",
@@ -4823,18 +5651,18 @@ function normalizeIndianMobile(raw) {
   };
 }
 function generateSecureOtp() {
-  return String(crypto5.randomInt(1e5, 1e6));
+  return String(crypto6.randomInt(1e5, 1e6));
 }
 function hashOtpValue(challengeId, mobileE164, otpCode, secret) {
-  return crypto5.createHmac("sha256", secret).update(`${challengeId}:${mobileE164}:${otpCode}`).digest("hex");
+  return crypto6.createHmac("sha256", secret).update(`${challengeId}:${mobileE164}:${otpCode}`).digest("hex");
 }
 function hashIdentifier(value, secret) {
-  return crypto5.createHmac("sha256", secret).update(`id:${value}`).digest("hex").slice(0, 32);
+  return crypto6.createHmac("sha256", secret).update(`id:${value}`).digest("hex").slice(0, 32);
 }
 function timingSafeEqualHex(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   try {
-    return crypto5.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+    return crypto6.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
   } catch {
     return false;
   }
@@ -4842,7 +5670,7 @@ function timingSafeEqualHex(a, b) {
 function verifyWebhookSignature(rawBody, headerSig, secret) {
   if (!secret || !headerSig) return false;
   const cleanSig = headerSig.replace(/^sha256=/i, "").trim();
-  const expected = crypto5.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const expected = crypto6.createHmac("sha256", secret).update(rawBody).digest("hex");
   return timingSafeEqualHex(cleanSig, expected);
 }
 var customLogSink = null;
@@ -5165,7 +5993,7 @@ var DevelopmentMockProvider = class {
     return {
       accepted: true,
       provider: this.name,
-      providerRequestId: `mock-${crypto5.randomUUID().slice(0, 8)}`,
+      providerRequestId: `mock-${crypto6.randomUUID().slice(0, 8)}`,
       deliveryStatus: "accepted_by_provider"
     };
   }
@@ -5236,7 +6064,7 @@ function checkAndRecordRateLimit(map, key, windowSeconds, maxRequests, nowMs = D
 }
 
 // server/whatsappOtp.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 var WHATSAPP_OTP_MESSAGES = {
   unavailable: "WhatsApp verification service is currently unavailable. Please contact the hospital.",
   invalidMobile: "Please enter a valid 10-digit Indian mobile number.",
@@ -5477,7 +6305,7 @@ var MSG91WhatsAppProvider = class {
       return {
         accepted: true,
         provider: this.name,
-        providerRequestId: json.data?.request_id || json.request_id || `msg91wa-${crypto6.randomUUID().slice(0, 8)}`,
+        providerRequestId: json.data?.request_id || json.request_id || `msg91wa-${crypto7.randomUUID().slice(0, 8)}`,
         deliveryStatus: "accepted_by_provider"
       };
     } catch (err) {
@@ -5510,7 +6338,7 @@ var DevelopmentMockWhatsAppProvider = class {
         safeMessage: "Mock WhatsApp provider is disabled in production."
       };
     }
-    const requestId = `wamock-${crypto6.randomUUID().slice(0, 8)}`;
+    const requestId = `wamock-${crypto7.randomUUID().slice(0, 8)}`;
     if (this.sink) {
       this.sink({ mobileE164: params.mobileE164, otpCode: params.otpCode, requestId });
     }
@@ -5547,11 +6375,11 @@ function createWhatsAppOtpProvider(config, hospitalOverride) {
 function verifyMetaWebhookSignature(rawBody, headerSignature, appSecret) {
   if (!headerSignature || !appSecret) return false;
   const cleaned = headerSignature.trim().toLowerCase();
-  const expected = `sha256=${crypto6.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex")}`;
+  const expected = `sha256=${crypto7.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex")}`;
   const a = Buffer.from(cleaned, "utf8");
   const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length) return false;
-  return crypto6.timingSafeEqual(a, b);
+  return crypto7.timingSafeEqual(a, b);
 }
 function mapWhatsAppDeliveryToOtpStatus(raw) {
   const s = raw.trim().toLowerCase();
@@ -5562,7 +6390,7 @@ function mapWhatsAppDeliveryToOtpStatus(raw) {
 }
 
 // server/videoProviders.ts
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 
 // src/utils/googleMeetValidation.ts
 var GOOGLE_MEET_CODE_PATH_RE = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})\/?$/i;
@@ -5651,12 +6479,12 @@ var DEFAULT_ALLOWED_MANUAL_HOSTS = [
   "daily.co"
 ];
 function getEncryptionKey(serverSecret) {
-  return crypto7.createHash("sha256").update(`taqvion-meeting-enc:${serverSecret}`).digest();
+  return crypto8.createHash("sha256").update(`taqvion-meeting-enc:${serverSecret}`).digest();
 }
 function encryptMeetingUrl(url, serverSecret) {
-  const iv = crypto7.randomBytes(12);
+  const iv = crypto8.randomBytes(12);
   const key = getEncryptionKey(serverSecret);
-  const cipher = crypto7.createCipheriv("aes-256-gcm", key, iv);
+  const cipher = crypto8.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(url, "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return `${iv.toString("base64url")}.${authTag.toString("base64url")}.${encrypted.toString("base64url")}`;
@@ -5667,7 +6495,7 @@ function decryptMeetingUrl(cipherText, serverSecret) {
     if (parts.length !== 3) return null;
     const [ivB64, tagB64, dataB64] = parts;
     const key = getEncryptionKey(serverSecret);
-    const decipher = crypto7.createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64url"));
+    const decipher = crypto8.createDecipheriv("aes-256-gcm", key, Buffer.from(ivB64, "base64url"));
     decipher.setAuthTag(Buffer.from(tagB64, "base64url"));
     const decrypted = Buffer.concat([
       decipher.update(Buffer.from(dataB64, "base64url")),
@@ -5679,10 +6507,10 @@ function decryptMeetingUrl(cipherText, serverSecret) {
   }
 }
 function generateOpaqueConsultToken() {
-  return crypto7.randomBytes(24).toString("base64url");
+  return crypto8.randomBytes(24).toString("base64url");
 }
 function hashMeetingUrlForUniqueness(normalizedUrl, serverSecret) {
-  return crypto7.createHmac("sha256", `taqvion-url-uniq:${serverSecret}`).update(normalizedUrl.trim().toLowerCase(), "utf8").digest("hex");
+  return crypto8.createHmac("sha256", `taqvion-url-uniq:${serverSecret}`).update(normalizedUrl.trim().toLowerCase(), "utf8").digest("hex");
 }
 function normalizeJitsiBaseUrl(raw) {
   const value = (raw || process.env.JITSI_BASE_URL || "https://meet.jit.si").trim().replace(/\/+$/, "");
@@ -5735,7 +6563,7 @@ function createJitsiMeeting(ctx, baseUrl) {
   const origin = normalizeJitsiBaseUrl(baseUrl);
   const rawAppt = (ctx.appointmentId || ctx.teleconsultId || "VISIT").toUpperCase();
   const cleanAppt = rawAppt.replace(/[^A-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20) || "VISIT";
-  const secureRandom = crypto7.randomBytes(8).toString("hex").toUpperCase();
+  const secureRandom = crypto8.randomBytes(8).toString("hex").toUpperCase();
   const opaqueRoomId = `HMS-TELE-${cleanAppt}-${secureRandom}`;
   const roomUrl = `${origin}/${opaqueRoomId}#config.prejoinPageEnabled=true&config.startWithAudioMuted=false&config.startWithVideoMuted=false&config.disableDeepLinking=true&config.localRecording.disable=true&config.fileRecordingsEnabled=false&config.liveStreamingEnabled=false`;
   return {
@@ -5794,7 +6622,7 @@ async function createGoogleMeetEvent(ctx, creds) {
   const startMs = new Date(ctx.startIso).getTime();
   const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
   const validEnd = new Date(validStart.getTime() + Math.max(5, Math.min(180, ctx.durationMinutes || 20)) * 6e4);
-  const requestId = `hms-${ctx.teleconsultId || crypto7.randomUUID()}-${Date.now()}`;
+  const requestId = `hms-${ctx.teleconsultId || crypto8.randomUUID()}-${Date.now()}`;
   try {
     const gResp = await fetch(
       `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
@@ -12620,7 +13448,7 @@ function normalizeDepartmentLabel(raw) {
 // server-api.ts
 var DJANGO_BACKEND_URL = (process.env.DJANGO_BACKEND_URL || "").trim().replace(/\/+$/, "");
 var IS_VERCEL = Boolean(process.env.VERCEL);
-var TOKEN_SECRET = process.env.JWT_SECRET || crypto8.randomBytes(32).toString("hex");
+var TOKEN_SECRET = process.env.JWT_SECRET || crypto9.randomBytes(32).toString("hex");
 var DATA_DIR = IS_VERCEL ? path2.resolve("/tmp", "taqvion-data") : path2.resolve(process.cwd(), ".data");
 var BACKUP_DIR = path2.resolve(DATA_DIR, "backups");
 var DB_FILE = path2.resolve(DATA_DIR, "taqvion_server_db.json");
@@ -12654,7 +13482,7 @@ var lastAutoBackupRunMs = 0;
 var sseClients = /* @__PURE__ */ new Set();
 var revokedTokenJtis = /* @__PURE__ */ new Set();
 function ensureDataDirs() {
-  fs2.mkdirSync(BACKUP_DIR, { recursive: true });
+  fs3.mkdirSync(BACKUP_DIR, { recursive: true });
 }
 function writeFileAtomic(targetPath, content) {
   const resolved = path2.resolve(targetPath);
@@ -12667,10 +13495,10 @@ function writeFileAtomic(targetPath, content) {
   else if (resolved === INTEGRATIONS_FILE) markPgDirty("integrations");
   else if (resolved === OTP_STATE_FILE) markPgDirty("otp_state");
   try {
-    fs2.mkdirSync(path2.dirname(resolved), { recursive: true });
+    fs3.mkdirSync(path2.dirname(resolved), { recursive: true });
     const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
-    fs2.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 384 });
-    fs2.renameSync(tmpPath, resolved);
+    fs3.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 384 });
+    fs3.renameSync(tmpPath, resolved);
   } catch (err) {
     if (!isPgEnabled()) {
       throw err;
@@ -12678,8 +13506,8 @@ function writeFileAtomic(targetPath, content) {
   }
 }
 function hashPasswordScrypt(password, salt) {
-  const usedSalt = salt || crypto8.randomBytes(16).toString("hex");
-  const derived = crypto8.scryptSync(password, usedSalt, 64).toString("hex");
+  const usedSalt = salt || crypto9.randomBytes(16).toString("hex");
+  const derived = crypto9.scryptSync(password, usedSalt, 64).toString("hex");
   return { salt: usedSalt, hash: derived };
 }
 function isValidCredEntry(entry) {
@@ -12691,29 +13519,29 @@ function verifyPasswordScrypt(password, salt, storedHash) {
   if (typeof salt !== "string" || salt.length === 0) return false;
   if (typeof storedHash !== "string" || !/^[0-9a-f]{128}$/i.test(storedHash)) return false;
   try {
-    const derived = crypto8.scryptSync(password, salt, 64);
+    const derived = crypto9.scryptSync(password, salt, 64);
     const expected = Buffer.from(storedHash, "hex");
     if (derived.length !== expected.length) return false;
-    return crypto8.timingSafeEqual(derived, expected);
+    return crypto9.timingSafeEqual(derived, expected);
   } catch {
     return false;
   }
 }
 function signToken(payload) {
-  const jti = crypto8.randomUUID();
+  const jti = crypto9.randomUUID();
   const exp = Math.floor(Date.now() / 1e3) + 60 * 60 * 12;
   const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString("base64url");
-  const sig = crypto8.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
+  const sig = crypto9.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
   return { token: `${fullPayload}.${sig}`, jti, exp };
 }
 function verifyToken(token) {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
-  const expectedSig = crypto8.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
+  const expectedSig = crypto9.createHmac("sha256", TOKEN_SECRET).update(body).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto8.timingSafeEqual(a, b)) return null;
+  if (a.length !== b.length || !crypto9.timingSafeEqual(a, b)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
     if (typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1e3)) return null;
@@ -12729,12 +13557,105 @@ var serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOStr
 var serverIntegrations = {};
 var serverOtpState = createEmptyOtpState();
 var pgLoaded = false;
+var pgForceFullReload = false;
 var pgLastCredsUpdatedAt = null;
+var pgLastIntegrationsUpdatedAt = null;
+var pgLastOtpUpdatedAt = null;
+var pgLastDemoAccessUpdatedAt = null;
+var pgLastRevisionCheckMs = 0;
+var pgSnapshotGeneration = 0;
+var recordRevisions = /* @__PURE__ */ new Map();
+var lastPersistedFingerprints = /* @__PURE__ */ new Map();
 var pendingPgDirty = /* @__PURE__ */ new Set();
+function recordFingerprint(rec) {
+  return JSON.stringify(rec);
+}
+function rebuildDbTracking(db, defaultRevision, existingRevs) {
+  const nextRevs = /* @__PURE__ */ new Map();
+  const nextFingerprints = /* @__PURE__ */ new Map();
+  for (const [col, val] of Object.entries(db)) {
+    if (!Array.isArray(val)) continue;
+    const revMap = /* @__PURE__ */ new Map();
+    const fpMap = /* @__PURE__ */ new Map();
+    const prevColRevs = existingRevs?.get(col);
+    for (const item of val) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
+      if (!id) continue;
+      revMap.set(id, prevColRevs?.get(id) ?? defaultRevision);
+      fpMap.set(id, recordFingerprint(rec));
+    }
+    nextRevs.set(col, revMap);
+    nextFingerprints.set(col, fpMap);
+  }
+  recordRevisions = nextRevs;
+  lastPersistedFingerprints = nextFingerprints;
+}
+function computeDbDiffForPg(db) {
+  const upserts = [];
+  const deletes = [];
+  const seenCols = /* @__PURE__ */ new Set();
+  for (const [collection, val] of Object.entries(db)) {
+    if (!Array.isArray(val)) continue;
+    seenCols.add(collection);
+    const prevFpMap = lastPersistedFingerprints.get(collection) ?? /* @__PURE__ */ new Map();
+    const currentIds = /* @__PURE__ */ new Set();
+    for (const item of val) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
+      if (!id) continue;
+      currentIds.add(id);
+      const fp = recordFingerprint(rec);
+      if (prevFpMap.get(id) !== fp) {
+        const tenantId = collection === "tenants" ? id : typeof rec.tenantId === "string" && rec.tenantId.trim() ? rec.tenantId.trim() : null;
+        const deletedAt = typeof rec.deletedAt === "string" && rec.deletedAt.trim() ? rec.deletedAt : null;
+        upserts.push({ collection, id, tenantId, deletedAt, payload: rec });
+      }
+    }
+    for (const prevId of prevFpMap.keys()) {
+      if (!currentIds.has(prevId)) {
+        deletes.push({ collection, id: prevId });
+      }
+    }
+  }
+  for (const [collection, prevFpMap] of lastPersistedFingerprints.entries()) {
+    if (seenCols.has(collection)) continue;
+    for (const prevId of prevFpMap.keys()) {
+      deletes.push({ collection, id: prevId });
+    }
+  }
+  return { upserts, deletes };
+}
+function commitTrackingFromDiff(upserts, deletes, revision) {
+  for (const u of upserts) {
+    let revMap = recordRevisions.get(u.collection);
+    if (!revMap) {
+      revMap = /* @__PURE__ */ new Map();
+      recordRevisions.set(u.collection, revMap);
+    }
+    revMap.set(u.id, revision);
+    let fpMap = lastPersistedFingerprints.get(u.collection);
+    if (!fpMap) {
+      fpMap = /* @__PURE__ */ new Map();
+      lastPersistedFingerprints.set(u.collection, fpMap);
+    }
+    fpMap.set(u.id, recordFingerprint(u.payload));
+  }
+  for (const d of deletes) {
+    recordRevisions.get(d.collection)?.delete(d.id);
+    lastPersistedFingerprints.get(d.collection)?.delete(d.id);
+  }
+}
+function markLocalDbRevisions(revision) {
+  const { upserts, deletes } = computeDbDiffForPg(serverDb);
+  commitTrackingFromDiff(upserts, deletes, revision);
+}
 function getOtpHashSecret() {
   const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
   if (fromEnv) return fromEnv;
-  return crypto8.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
+  return crypto9.createHash("sha256").update(`otp:${TOKEN_SECRET}`).digest("hex");
 }
 function persistOtpState() {
   pruneOtpState(serverOtpState);
@@ -12747,18 +13668,39 @@ async function flushPgWrites() {
   if (!isPgEnabled() || pendingPgDirty.size === 0) return;
   const keys = [...pendingPgDirty];
   pendingPgDirty.clear();
-  const entries = [];
+  const shouldWriteDb = keys.includes("db") && Boolean(serverDb);
+  const diff = shouldWriteDb ? computeDbDiffForPg(serverDb) : { upserts: [], deletes: [] };
+  const auxEntries = [];
   for (const k of keys) {
-    if (k === "db" && serverDb) entries.push({ key: "db", value: serverDb });
-    if (k === "creds") entries.push({ key: "creds", value: serverCreds });
-    if (k === "meta") entries.push({ key: "meta", value: serverMeta });
-    if (k === "integrations") entries.push({ key: "integrations", value: serverIntegrations });
-    if (k === "otp_state") entries.push({ key: "otp_state", value: serverOtpState });
+    if (k === "creds") auxEntries.push({ key: "creds", value: serverCreds });
+    if (k === "integrations") auxEntries.push({ key: "integrations", value: serverIntegrations });
+    if (k === "otp_state") auxEntries.push({ key: "otp_state", value: serverOtpState });
+  }
+  if (diff.upserts.length === 0 && diff.deletes.length === 0 && auxEntries.length === 0 && !keys.includes("meta")) {
+    return;
   }
   try {
-    await savePgEntries(entries);
+    const saved = await savePgIncremental({
+      revision: serverMeta.revision,
+      schemaVersion: serverDb?.schemaVersion ?? 11,
+      auditSequence: serverDb?.auditSequence ?? 0,
+      meta: serverMeta,
+      upserts: diff.upserts,
+      deletes: diff.deletes,
+      auxEntries
+    });
+    serverMeta.revision = saved.revision;
+    serverMeta.updatedAt = saved.updatedAt;
+    if (saved.credsUpdatedAt) pgLastCredsUpdatedAt = saved.credsUpdatedAt;
+    if (saved.integrationsUpdatedAt) pgLastIntegrationsUpdatedAt = saved.integrationsUpdatedAt;
+    if (saved.otpUpdatedAt) pgLastOtpUpdatedAt = saved.otpUpdatedAt;
+    if (saved.demoAccessUpdatedAt) pgLastDemoAccessUpdatedAt = saved.demoAccessUpdatedAt;
+    if (shouldWriteDb) {
+      commitTrackingFromDiff(diff.upserts, diff.deletes, saved.revision);
+    }
+    pgLastRevisionCheckMs = Date.now();
   } catch (err) {
-    keys.forEach((k) => pendingPgDirty.add(k));
+    pgForceFullReload = true;
     throw err;
   }
 }
@@ -13052,14 +13994,14 @@ function sanitizeDbForClient(db) {
 }
 function listBackupFiles() {
   try {
-    if (!fs2.existsSync(BACKUP_DIR)) return [];
-    return fs2.readdirSync(BACKUP_DIR).filter((f) => f.endsWith(".json")).sort().reverse();
+    if (!fs3.existsSync(BACKUP_DIR)) return [];
+    return fs3.readdirSync(BACKUP_DIR).filter((f) => f.endsWith(".json")).sort().reverse();
   } catch {
     return [];
   }
 }
 function sha256Hex(content) {
-  return crypto8.createHash("sha256").update(content, "utf8").digest("hex");
+  return crypto9.createHash("sha256").update(content, "utf8").digest("hex");
 }
 function createBackupSnapshot(prefix = "auto", force = false) {
   if (IS_VERCEL && prefix === "auto") {
@@ -13091,7 +14033,7 @@ function createBackupSnapshot(prefix = "auto", force = false) {
       try {
         const stalePath = path2.resolve(BACKUP_DIR, stale);
         if (stalePath.startsWith(BACKUP_DIR + path2.sep)) {
-          fs2.unlinkSync(stalePath);
+          fs3.unlinkSync(stalePath);
         }
       } catch {
       }
@@ -13119,7 +14061,7 @@ function getBackupStatusSummary() {
     maxRollingBackups: MAX_ROLLING_BACKUPS,
     recentBackups: files.slice(0, 8).map((name) => {
       try {
-        const st = fs2.statSync(path2.resolve(BACKUP_DIR, name));
+        const st = fs3.statSync(path2.resolve(BACKUP_DIR, name));
         return { name, bytes: st.size, createdAt: st.mtime.toISOString() };
       } catch {
         return { name, bytes: 0, createdAt: "" };
@@ -13131,8 +14073,8 @@ function loadServerState() {
   ensureDataDirs();
   if (!normalizeEnvValue(process.env.JWT_SECRET)) {
     try {
-      if (fs2.existsSync(LOCAL_SECRET_FILE)) {
-        const persisted = fs2.readFileSync(LOCAL_SECRET_FILE, "utf8").trim();
+      if (fs3.existsSync(LOCAL_SECRET_FILE)) {
+        const persisted = fs3.readFileSync(LOCAL_SECRET_FILE, "utf8").trim();
         if (persisted.length >= 32) {
           TOKEN_SECRET = persisted;
         } else {
@@ -13144,27 +14086,27 @@ function loadServerState() {
     } catch {
     }
   }
-  if (fs2.existsSync(CREDS_FILE)) {
+  if (fs3.existsSync(CREDS_FILE)) {
     try {
-      serverCreds = JSON.parse(fs2.readFileSync(CREDS_FILE, "utf8"));
+      serverCreds = JSON.parse(fs3.readFileSync(CREDS_FILE, "utf8"));
     } catch {
       serverCreds = {};
     }
   } else {
     serverCreds = {};
   }
-  if (fs2.existsSync(INTEGRATIONS_FILE)) {
+  if (fs3.existsSync(INTEGRATIONS_FILE)) {
     try {
-      serverIntegrations = JSON.parse(fs2.readFileSync(INTEGRATIONS_FILE, "utf8"));
+      serverIntegrations = JSON.parse(fs3.readFileSync(INTEGRATIONS_FILE, "utf8"));
     } catch {
       serverIntegrations = {};
     }
   } else {
     serverIntegrations = {};
   }
-  if (fs2.existsSync(OTP_STATE_FILE)) {
+  if (fs3.existsSync(OTP_STATE_FILE)) {
     try {
-      const rawOtp = JSON.parse(fs2.readFileSync(OTP_STATE_FILE, "utf8"));
+      const rawOtp = JSON.parse(fs3.readFileSync(OTP_STATE_FILE, "utf8"));
       serverOtpState = {
         version: 1,
         challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
@@ -13178,22 +14120,23 @@ function loadServerState() {
   } else {
     serverOtpState = createEmptyOtpState();
   }
-  if (fs2.existsSync(META_FILE)) {
+  if (fs3.existsSync(META_FILE)) {
     try {
-      serverMeta = JSON.parse(fs2.readFileSync(META_FILE, "utf8"));
+      serverMeta = JSON.parse(fs3.readFileSync(META_FILE, "utf8"));
       if (!serverMeta.tombstones) serverMeta.tombstones = {};
       if (!Array.isArray(serverMeta.processedMutations)) serverMeta.processedMutations = [];
     } catch {
       serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [], tombstones: {} };
     }
   }
-  if (fs2.existsSync(DB_FILE)) {
+  if (fs3.existsSync(DB_FILE)) {
     try {
-      const parsed = JSON.parse(fs2.readFileSync(DB_FILE, "utf8"));
+      const parsed = JSON.parse(fs3.readFileSync(DB_FILE, "utf8"));
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
         syncCredsFromUsers(serverDb.users);
         reconcileFounderAccount();
+        rebuildDbTracking(serverDb, serverMeta.revision);
         if (listBackupFiles().length === 0) {
           createBackupSnapshot("auto", true);
         }
@@ -13205,11 +14148,34 @@ function loadServerState() {
   serverDb = buildSeedDatabase();
   syncCredsFromUsers(serverDb.users);
   reconcileFounderAccount();
+  rebuildDbTracking(serverDb, serverMeta.revision);
   writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
   writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
   createBackupSnapshot("auto", true);
 }
-async function ensurePgStateLoaded(forceCheck = true) {
+function applyOtpStateValue(rawOtp) {
+  if (!rawOtp || typeof rawOtp !== "object") return;
+  const o = rawOtp;
+  serverOtpState = {
+    version: 1,
+    challenges: Array.isArray(o.challenges) ? o.challenges : [],
+    mobileLimits: o.mobileLimits && typeof o.mobileLimits === "object" ? o.mobileLimits : {},
+    ipLimits: o.ipLimits && typeof o.ipLimits === "object" ? o.ipLimits : {},
+    dailyCounter: o.dailyCounter && typeof o.dailyCounter.dateKey === "string" ? o.dailyCounter : { dateKey: todayDateKey(), count: 0 }
+  };
+}
+function applyMetaObject(m) {
+  const pm = m;
+  serverMeta = {
+    ...serverMeta,
+    ...pm,
+    revision: typeof pm.revision === "number" ? pm.revision : serverMeta.revision,
+    updatedAt: typeof pm.updatedAt === "string" ? pm.updatedAt : serverMeta.updatedAt,
+    processedMutations: Array.isArray(pm.processedMutations) ? pm.processedMutations : [],
+    tombstones: pm.tombstones && typeof pm.tombstones === "object" ? pm.tombstones : {}
+  };
+}
+async function ensurePgStateLoaded(forceCheck = true, bypassTtl = false) {
   if (!isPgEnabled()) return;
   try {
     ensureDataDirs();
@@ -13218,106 +14184,139 @@ async function ensurePgStateLoaded(forceCheck = true) {
   if (!process.env.JWT_SECRET) {
     TOKEN_SECRET = await loadOrCreatePgSecret("jwt_secret", TOKEN_SECRET);
   }
-  if (!pgLoaded) {
-    const bundle = await loadPgBundle();
-    if (bundle) {
-      const parsed = bundle.db;
+  if (!pgLoaded || pgForceFullReload) {
+    const initial = await loadPgInitialState();
+    if (initial) {
+      const parsed = initial.db;
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
-        serverCreds = bundle.creds || {};
-        if (bundle.integrations && typeof bundle.integrations === "object") {
-          serverIntegrations = bundle.integrations;
+        serverCreds = initial.creds || {};
+        if (initial.integrations && typeof initial.integrations === "object") {
+          serverIntegrations = initial.integrations;
         }
-        if (bundle.otp_state && typeof bundle.otp_state === "object") {
-          const rawOtp = bundle.otp_state;
-          serverOtpState = {
-            version: 1,
-            challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
-            mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === "object" ? rawOtp.mobileLimits : {},
-            ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === "object" ? rawOtp.ipLimits : {},
-            dailyCounter: rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === "string" ? rawOtp.dailyCounter : { dateKey: todayDateKey(), count: 0 }
-          };
-        }
-        const m = bundle.meta || {};
-        serverMeta = {
-          revision: typeof m.revision === "number" ? m.revision : 1,
-          updatedAt: typeof m.updatedAt === "string" ? m.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
-          processedMutations: Array.isArray(m.processedMutations) ? m.processedMutations : [],
-          tombstones: m.tombstones && typeof m.tombstones === "object" ? m.tombstones : {},
-          lastBackupAt: m.lastBackupAt ?? null,
-          lastBackupFile: m.lastBackupFile ?? null,
-          lastBackupBytes: m.lastBackupBytes ?? 0,
-          lastBackupChecksum: m.lastBackupChecksum ?? null,
-          backupCount: m.backupCount ?? 0
-        };
+        applyOtpStateValue(initial.otp_state);
+        applyMetaObject(initial.meta);
+        rebuildDbTracking(serverDb, serverMeta.revision, initial.recordRevisions);
+        pgLastCredsUpdatedAt = initial.metaState.credsUpdatedAt;
+        pgLastIntegrationsUpdatedAt = initial.metaState.integrationsUpdatedAt;
+        pgLastOtpUpdatedAt = initial.metaState.otpUpdatedAt;
+        pgLastDemoAccessUpdatedAt = initial.metaState.demoAccessUpdatedAt;
+        pgForceFullReload = false;
+        pgLoaded = true;
+        pgSnapshotGeneration += 1;
+        pgLastRevisionCheckMs = Date.now();
         const reconciled = reconcileFounderAccount();
         if (reconciled) {
           await flushPgWrites();
         }
-        const info2 = await getPgMetaRevision();
-        pgLastCredsUpdatedAt = info2?.credsUpdatedAt ?? null;
-        pgLoaded = true;
         return;
       }
     }
     serverDb = buildSeedDatabase();
     serverCreds = {};
     serverMeta = { revision: 1, updatedAt: (/* @__PURE__ */ new Date()).toISOString(), processedMutations: [], tombstones: {} };
+    lastPersistedFingerprints = /* @__PURE__ */ new Map();
+    recordRevisions = /* @__PURE__ */ new Map();
     syncCredsFromUsers(serverDb.users);
     reconcileFounderAccount();
     markPgDirty("db");
     markPgDirty("creds");
     markPgDirty("meta");
     await flushPgWrites();
-    const info = await getPgMetaRevision();
-    pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
+    pgForceFullReload = false;
     pgLoaded = true;
+    pgSnapshotGeneration += 1;
+    pgLastRevisionCheckMs = Date.now();
     return;
   }
-  if (forceCheck) {
-    const info = await getPgMetaRevision();
-    if (info && (info.revision > serverMeta.revision || info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt)) {
-      const bundle = await loadPgBundle();
-      if (bundle) {
-        const parsed = bundle.db;
-        if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
-          serverDb = parsed;
-          serverCreds = bundle.creds || {};
-          if (bundle.integrations && typeof bundle.integrations === "object") {
-            serverIntegrations = bundle.integrations;
-          }
-          if (bundle.otp_state && typeof bundle.otp_state === "object") {
-            const rawOtp = bundle.otp_state;
-            serverOtpState = {
-              version: 1,
-              challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
-              mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === "object" ? rawOtp.mobileLimits : {},
-              ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === "object" ? rawOtp.ipLimits : {},
-              dailyCounter: rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === "string" ? rawOtp.dailyCounter : { dateKey: todayDateKey(), count: 0 }
-            };
-          }
-          const m = bundle.meta || {};
-          serverMeta = {
-            ...serverMeta,
-            ...m,
-            processedMutations: Array.isArray(m.processedMutations) ? m.processedMutations : [],
-            tombstones: m.tombstones && typeof m.tombstones === "object" ? m.tombstones : {}
-          };
-          pgLastCredsUpdatedAt = info.credsUpdatedAt ?? pgLastCredsUpdatedAt;
-          const reconciled = reconcileFounderAccount();
-          if (reconciled) {
-            await flushPgWrites();
-            const refreshed = await getPgMetaRevision();
-            pgLastCredsUpdatedAt = refreshed?.credsUpdatedAt ?? pgLastCredsUpdatedAt;
-          }
-        }
+  if (!forceCheck) return;
+  if (!bypassTtl && Date.now() - pgLastRevisionCheckMs < 1500) {
+    return;
+  }
+  const info = await getPgMetaRevision();
+  pgLastRevisionCheckMs = Date.now();
+  if (!info) return;
+  if (info.revision > serverMeta.revision) {
+    const delta = await loadPgChangesSince(serverMeta.revision);
+    if (delta) {
+      applyMetaObject(delta.meta);
+      serverMeta.revision = delta.revision;
+      serverMeta.updatedAt = delta.updatedAt;
+      if (delta.auditSequence > (serverDb.auditSequence || 0)) {
+        serverDb.auditSequence = delta.auditSequence;
       }
+      const dbRec = serverDb;
+      for (const row of delta.records) {
+        if (!Array.isArray(dbRec[row.collection])) {
+          dbRec[row.collection] = [];
+        }
+        const arr = dbRec[row.collection];
+        const idx = arr.findIndex((item) => item && item.id === row.id);
+        if (idx >= 0) {
+          arr[idx] = row.payload;
+        } else {
+          arr.push(row.payload);
+        }
+        let revMap = recordRevisions.get(row.collection);
+        if (!revMap) {
+          revMap = /* @__PURE__ */ new Map();
+          recordRevisions.set(row.collection, revMap);
+        }
+        revMap.set(row.id, row.revision);
+        let fpMap = lastPersistedFingerprints.get(row.collection);
+        if (!fpMap) {
+          fpMap = /* @__PURE__ */ new Map();
+          lastPersistedFingerprints.set(row.collection, fpMap);
+        }
+        fpMap.set(row.id, recordFingerprint(row.payload));
+      }
+      for (const [col, idMap] of Object.entries(serverMeta.tombstones || {})) {
+        const arr = dbRec[col];
+        if (!Array.isArray(arr) || !idMap) continue;
+        dbRec[col] = arr.filter((r) => {
+          const id = r && typeof r === "object" ? r.id : void 0;
+          if (typeof id === "string" && idMap[id]) {
+            recordRevisions.get(col)?.delete(id);
+            lastPersistedFingerprints.get(col)?.delete(id);
+            return false;
+          }
+          return true;
+        });
+      }
+      pgSnapshotGeneration += 1;
     }
+  }
+  if (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt) {
+    const credsRow = await loadPgAuxKey("creds");
+    if (credsRow && credsRow.value && typeof credsRow.value === "object") {
+      serverCreds = credsRow.value;
+    }
+    pgLastCredsUpdatedAt = info.credsUpdatedAt;
+  }
+  if (info.integrationsUpdatedAt && info.integrationsUpdatedAt !== pgLastIntegrationsUpdatedAt) {
+    const intRow = await loadPgAuxKey("integrations");
+    if (intRow && intRow.value && typeof intRow.value === "object") {
+      serverIntegrations = intRow.value;
+    }
+    pgLastIntegrationsUpdatedAt = info.integrationsUpdatedAt;
+  }
+  if (info.otpUpdatedAt && info.otpUpdatedAt !== pgLastOtpUpdatedAt) {
+    const otpRow = await loadPgAuxKey("otp_state");
+    if (otpRow) {
+      applyOtpStateValue(otpRow.value);
+    }
+    pgLastOtpUpdatedAt = info.otpUpdatedAt;
+  }
+  if (info.demoAccessUpdatedAt) {
+    pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt;
   }
 }
 function persistServerState(sourceClientId, affectedTenantIds, forceBackup = false) {
   serverMeta.revision += 1;
   serverMeta.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  if (!isPgEnabled()) {
+    markLocalDbRevisions(serverMeta.revision);
+  }
   writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
   writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
   createBackupSnapshot("auto", forceBackup);
@@ -13682,7 +14681,7 @@ function appendServerAudit(actor, action, resource, recordId, summary) {
   serverDb.auditSequence = (serverDb.auditSequence || 0) + 1;
   serverDb.auditEvents = serverDb.auditEvents || [];
   serverDb.auditEvents.unshift({
-    id: `aud-${crypto8.randomBytes(6).toString("hex")}`,
+    id: `aud-${crypto9.randomBytes(6).toString("hex")}`,
     tenantId: actor.tenantId,
     hospitalId: actor.hospitalId,
     branchId: actor.branchId,
@@ -13902,31 +14901,45 @@ async function createApiApp() {
   if (isPgEnabled() && !DJANGO_BACKEND_URL) {
     app.use("/api/v1", async (req, res, next) => {
       try {
-        if (req.path !== "/sync/events") {
-          await ensurePgStateLoaded(true);
+        const isWrite = req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS";
+        const isSyncCheck = req.path === "/sync/revision" || req.path === "/state/delta" || req.path === "/state/snapshot";
+        if (req.path !== "/sync/events" && req.path !== "/health") {
+          await ensurePgStateLoaded(true, isWrite || isSyncCheck);
         }
         const origJson = res.json.bind(res);
         res.json = ((body) => {
           if (pendingPgDirty.size === 0) {
             return origJson(body);
           }
-          flushPgWrites().then(async () => {
-            const info = await getPgMetaRevision().catch(() => null);
-            if (info?.credsUpdatedAt) pgLastCredsUpdatedAt = info.credsUpdatedAt;
+          flushPgWrites().then(() => {
+            if (body && typeof body === "object" && "revision" in body) {
+              body.revision = serverMeta.revision;
+              body.updatedAt = serverMeta.updatedAt;
+            }
             origJson(body);
           }).catch((err) => {
-            console.error("[taqvion] pg flush error:", err);
+            const diagnostics = getPgSafeDiagnostics(err);
+            console.error("[taqvion] pg flush error:", diagnostics.errorCode, diagnostics.pgBundleVersion);
             if (!res.headersSent) {
-              res.status(500);
-              origJson({ code: "STORAGE_ERROR", message: "Failed to persist changes to database." });
+              res.status(503);
+              origJson({
+                code: "DATABASE_UNAVAILABLE",
+                message: "Database write failed. Changes were not saved \u2014 please retry.",
+                diagnostics
+              });
             }
           });
           return res;
         });
         next();
       } catch (err) {
-        console.error("[taqvion] pg sync error:", err);
-        res.status(503).json({ code: "DATABASE_UNAVAILABLE", message: "Database temporarily unavailable. Please try again." });
+        const diagnostics = getPgSafeDiagnostics(err);
+        console.error("[taqvion] pg sync error:", diagnostics.errorCode, diagnostics.pgBundleVersion);
+        res.status(503).json({
+          code: "DATABASE_UNAVAILABLE",
+          message: "Database temporarily unavailable. Please try again.",
+          diagnostics
+        });
       }
     });
   }
@@ -13963,14 +14976,52 @@ async function createApiApp() {
       return flag !== false;
     };
     var isServerAiFeatureEnabled = isServerAiFeatureEnabled2;
-    app.get("/api/v1/health", (_req, res) => {
+    app.get("/api/v1/health", async (_req, res) => {
       const backup = getBackupStatusSummary();
+      if (isPgEnabled()) {
+        const pgHealth = await checkPgHealth();
+        if (!pgHealth.ok) {
+          res.status(503).json({
+            status: "error",
+            database: "unavailable",
+            backend: "vercel-postgresql-store",
+            storageMode: getStorageMode(),
+            error: "PostgreSQL database is unreachable.",
+            errorCode: pgHealth.diagnostics.errorCode,
+            latencyMs: pgHealth.latencyMs,
+            diagnostics: pgHealth.diagnostics
+          });
+          return;
+        }
+        res.json({
+          status: "ok",
+          database: "connected",
+          backend: "vercel-postgresql-store",
+          storageMode: getStorageMode(),
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          sseSupported: !IS_VERCEL,
+          dbLatencyMs: pgHealth.latencyMs,
+          sslMode: pgHealth.sslMode,
+          hasCustomCa: pgHealth.hasCustomCa,
+          sourceEnv: pgHealth.sourceEnv,
+          diagnostics: pgHealth.diagnostics,
+          lastBackupAt: backup.lastBackupAt,
+          backupCount: backup.backupCount,
+          connectedClients: sseClients.size,
+          pgMetrics: getPgMetrics()
+        });
+        return;
+      }
       res.json({
         status: "ok",
-        backend: isPgEnabled() ? "vercel-postgresql-store" : "express-transactional-store",
+        database: "local",
+        backend: "express-transactional-store",
         storageMode: getStorageMode(),
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
+        sseSupported: !IS_VERCEL,
+        diagnostics: getPgSafeDiagnostics(),
         lastBackupAt: backup.lastBackupAt,
         backupCount: backup.backupCount,
         connectedClients: sseClients.size
@@ -13980,13 +15031,15 @@ async function createApiApp() {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const backup = getBackupStatusSummary();
+      res.setHeader("Cache-Control", "no-store");
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
+        sseSupported: !IS_VERCEL,
         lastBackupAt: backup.lastBackupAt,
         backupCount: backup.backupCount,
         lastBackupChecksum: backup.lastBackupChecksum,
-        backend: "express-transactional-store"
+        backend: isPgEnabled() ? "vercel-postgresql-store" : "express-transactional-store"
       });
     });
     app.get("/api/v1/sync/events", (req, res) => {
@@ -13999,7 +15052,7 @@ async function createApiApp() {
       res.setHeader("X-Accel-Buffering", "no");
       res.flushHeaders?.();
       const client = {
-        id: crypto8.randomUUID(),
+        id: crypto9.randomUUID(),
         res,
         userId: claims.sub,
         isSuperAdmin: claims.isSuperAdmin,
@@ -14009,11 +15062,12 @@ async function createApiApp() {
       res.write(
         `data: ${JSON.stringify({
           type: "connected",
+          sseSupported: !IS_VERCEL,
           revision: serverMeta.revision,
           updatedAt: serverMeta.updatedAt,
           lastBackupAt: serverMeta.lastBackupAt ?? null,
           backupCount: serverMeta.backupCount ?? listBackupFiles().length,
-          backend: "express-transactional-store"
+          backend: isPgEnabled() ? "vercel-postgresql-store" : "express-transactional-store"
         })}
 
 `
@@ -14949,7 +16003,7 @@ async function createApiApp() {
         const ba = Buffer.from(a, "utf8");
         const bb = Buffer.from(b, "utf8");
         if (ba.length !== bb.length) return false;
-        return crypto8.timingSafeEqual(ba, bb);
+        return crypto9.timingSafeEqual(ba, bb);
       };
       const uhidNorm = rawUhid ? normalizeUhid(rawUhid) : "";
       const dobNorm = rawDob ? normalizeDob(rawDob) : "";
@@ -15131,7 +16185,7 @@ async function createApiApp() {
           ch.status = "invalidated";
         }
       }
-      const challengeId = `potp-${crypto8.randomUUID()}`;
+      const challengeId = `potp-${crypto9.randomUUID()}`;
       const ts = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + cfg.expirySeconds * 1e3).toISOString();
       if (matchedPatients.length === 0) {
@@ -15612,12 +16666,21 @@ async function createApiApp() {
     app.get("/api/v1/state/snapshot", (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
+      const scopeTag = claims.isPatientPortal ? `pat-${claims.patientId || claims.sub}` : claims.isSuperAdmin ? "super" : `ten-${[...getAllowedTenantsForClaims(claims) ?? []].sort().join(",")}`;
+      const etag = `W/"rev-${serverMeta.revision}-${pgSnapshotGeneration}-${scopeTag}"`;
+      res.setHeader("ETag", etag);
+      res.setHeader("Cache-Control", "no-cache");
+      if (req.headers["if-none-match"] === etag) {
+        res.status(304).end();
+        return;
+      }
       const backup = getBackupStatusSummary();
       if (claims.isPatientPortal) {
         res.json({
           revision: serverMeta.revision,
           updatedAt: serverMeta.updatedAt,
-          backend: "express-transactional-store",
+          backend: isPgEnabled() ? "vercel-postgresql-store" : "express-transactional-store",
+          sseSupported: !IS_VERCEL,
           lastBackupAt: null,
           backupCount: 0,
           lastBackupChecksum: null,
@@ -15629,11 +16692,106 @@ async function createApiApp() {
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
-        backend: "express-transactional-store",
+        backend: isPgEnabled() ? "vercel-postgresql-store" : "express-transactional-store",
+        sseSupported: !IS_VERCEL,
         lastBackupAt: backup.lastBackupAt,
         backupCount: backup.backupCount,
         lastBackupChecksum: backup.lastBackupChecksum,
         db: filterDbForAllowedTenants(serverDb, allowed)
+      });
+    });
+    app.get("/api/v1/state/delta", (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const sinceRaw = req.query.sinceRevision;
+      const sinceRevision = typeof sinceRaw === "string" ? Number.parseInt(sinceRaw, 10) : NaN;
+      res.setHeader("Cache-Control", "no-store");
+      if (!Number.isFinite(sinceRevision) || sinceRevision <= 0 || recordRevisions.size === 0) {
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          fullSnapshotRequired: true
+        });
+        return;
+      }
+      if (sinceRevision >= serverMeta.revision) {
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          unchanged: true,
+          fullSnapshotRequired: false,
+          auditSequence: serverDb.auditSequence || 0,
+          changes: {},
+          tombstones: {},
+          backend: isPgEnabled() ? "vercel-postgresql-store" : "express-transactional-store"
+        });
+        return;
+      }
+      const candidateDb = {
+        schemaVersion: serverDb.schemaVersion,
+        auditSequence: serverDb.auditSequence || 0,
+        otpChallenges: []
+      };
+      const dbRec = serverDb;
+      for (const [col, revMap] of recordRevisions.entries()) {
+        const arr = dbRec[col];
+        if (!Array.isArray(arr)) continue;
+        const changedIds = /* @__PURE__ */ new Set();
+        for (const [id, rev] of revMap.entries()) {
+          if (rev > sinceRevision) changedIds.add(id);
+        }
+        if (changedIds.size === 0) continue;
+        candidateDb[col] = arr.filter((item) => {
+          const id = item && typeof item === "object" ? item.id : void 0;
+          return typeof id === "string" && changedIds.has(id);
+        });
+      }
+      let scopedChanges = {};
+      if (claims.isPatientPortal) {
+        const filtered = filterDbForPatientSession(
+          { ...serverDb, ...candidateDb, patients: serverDb.patients, tenants: serverDb.tenants, hospitals: serverDb.hospitals, branches: serverDb.branches, memberships: serverDb.memberships, roles: serverDb.roles, users: serverDb.users },
+          claims
+        );
+        const filteredRec = filtered;
+        for (const col of Object.keys(candidateDb)) {
+          if (col === "schemaVersion" || col === "auditSequence" || col === "otpChallenges") continue;
+          const rows = filteredRec[col];
+          if (Array.isArray(rows) && rows.length > 0) {
+            scopedChanges[col] = rows;
+          }
+        }
+      } else {
+        const allowed = getAllowedTenantsForClaims(claims);
+        const filtered = filterDbForAllowedTenants(
+          {
+            ...candidateDb,
+            branches: Array.isArray(candidateDb.branches) ? candidateDb.branches : serverDb.branches,
+            memberships: Array.isArray(candidateDb.memberships) ? candidateDb.memberships : serverDb.memberships
+          },
+          allowed
+        );
+        const filteredRec = filtered;
+        for (const col of Object.keys(candidateDb)) {
+          if (col === "schemaVersion" || col === "auditSequence" || col === "otpChallenges") continue;
+          const rows = filteredRec[col];
+          if (Array.isArray(rows) && rows.length > 0) {
+            scopedChanges[col] = rows;
+          }
+        }
+      }
+      const backup = getBackupStatusSummary();
+      res.json({
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        unchanged: false,
+        fullSnapshotRequired: false,
+        auditSequence: serverDb.auditSequence || 0,
+        lastBackupAt: claims.isPatientPortal ? null : backup.lastBackupAt,
+        backupCount: claims.isPatientPortal ? 0 : backup.backupCount,
+        lastBackupChecksum: claims.isPatientPortal ? null : backup.lastBackupChecksum,
+        changes: scopedChanges,
+        tombstones: serverMeta.tombstones || {},
+        backend: isPgEnabled() ? "vercel-postgresql-store" : "express-transactional-store"
       });
     });
     app.post("/api/v1/state/sync", (req, res) => {
@@ -15649,10 +16807,13 @@ async function createApiApp() {
       const allowed = getAllowedTenantsForClaims(claims);
       const mutationId = String(req.body?.clientMutationId || "").trim();
       const sourceClientId = String(req.body?.clientId || req.headers["x-client-id"] || "").trim();
-      const incoming = req.body?.db;
+      const preferDelta = req.body?.preferDelta === true;
+      const incomingDelta = req.body?.delta && typeof req.body.delta === "object" ? req.body.delta : void 0;
+      const incomingDb = req.body?.db;
       const incomingTombstones = req.body?.tombstones;
-      if (!incoming || incoming.schemaVersion !== 11 || !Array.isArray(incoming.tenants)) {
-        res.status(400).json({ code: "INVALID_PAYLOAD", message: "Expected valid HmsDatabase v11 payload." });
+      const incoming = incomingDelta ? { schemaVersion: 11, ...incomingDelta } : incomingDb && incomingDb.schemaVersion === 11 && Array.isArray(incomingDb.tenants) ? incomingDb : null;
+      if (!incoming) {
+        res.status(400).json({ code: "INVALID_PAYLOAD", message: "Expected valid delta or HmsDatabase v11 payload." });
         return;
       }
       if (mutationId && serverMeta.processedMutations.includes(mutationId)) {
@@ -15670,7 +16831,8 @@ async function createApiApp() {
         return;
       }
       const branchToTenant = /* @__PURE__ */ new Map();
-      for (const br of [...serverDb.branches || [], ...incoming.branches || []]) {
+      const incomingBranches = Array.isArray(incoming.branches) ? incoming.branches : [];
+      for (const br of [...serverDb.branches || [], ...incomingBranches]) {
         if (br?.id && br?.tenantId) branchToTenant.set(br.id, br.tenantId);
       }
       const scopedTombstones = {};
@@ -15693,7 +16855,7 @@ async function createApiApp() {
       const nextDb = {
         ...serverDb,
         schemaVersion: 11,
-        auditSequence: Math.max(serverDb.auditSequence || 0, incoming.auditSequence || 0)
+        auditSequence: Math.max(serverDb.auditSequence || 0, typeof incoming.auditSequence === "number" ? incoming.auditSequence : 0)
       };
       let totalMerged = 0;
       let totalConflictsResolved = 0;
@@ -15756,6 +16918,59 @@ async function createApiApp() {
         persistServerState(sourceClientId, allowed === null ? null : affectedTenants, credsOrUsersChanged);
       }
       const backup = getBackupStatusSummary();
+      if (preferDelta) {
+        const baseRevRaw = Number(req.body?.baseRevision);
+        const sinceRev = Number.isFinite(baseRevRaw) && baseRevRaw > 0 ? baseRevRaw : Math.max(0, serverMeta.revision - 1);
+        const candidateDelta = {
+          schemaVersion: serverDb.schemaVersion,
+          auditSequence: serverDb.auditSequence || 0,
+          otpChallenges: []
+        };
+        const dbRec = serverDb;
+        for (const [col, revMap] of recordRevisions.entries()) {
+          const arr = dbRec[col];
+          if (!Array.isArray(arr)) continue;
+          const changedIds = /* @__PURE__ */ new Set();
+          for (const [id, rev] of revMap.entries()) {
+            if (rev > sinceRev) changedIds.add(id);
+          }
+          if (changedIds.size === 0) continue;
+          candidateDelta[col] = arr.filter((item) => {
+            const id = item && typeof item === "object" ? item.id : void 0;
+            return typeof id === "string" && changedIds.has(id);
+          });
+        }
+        const filteredDelta = filterDbForAllowedTenants(
+          {
+            ...candidateDelta,
+            branches: Array.isArray(candidateDelta.branches) ? candidateDelta.branches : serverDb.branches,
+            memberships: Array.isArray(candidateDelta.memberships) ? candidateDelta.memberships : serverDb.memberships
+          },
+          allowed
+        );
+        const deltaOut = {};
+        for (const col of Object.keys(candidateDelta)) {
+          if (col === "schemaVersion" || col === "auditSequence" || col === "otpChallenges") continue;
+          const rows = filteredDelta[col];
+          if (Array.isArray(rows) && rows.length > 0) {
+            deltaOut[col] = rows;
+          }
+        }
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          deduplicated: false,
+          mergedCount: totalMerged,
+          conflictsResolved: totalConflictsResolved,
+          lastBackupAt: backup.lastBackupAt,
+          backupCount: backup.backupCount,
+          lastBackupChecksum: backup.lastBackupChecksum,
+          delta: deltaOut,
+          tombstones: serverMeta.tombstones || {},
+          auditSequence: serverDb.auditSequence || 0
+        });
+        return;
+      }
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
@@ -15809,11 +17024,11 @@ async function createApiApp() {
         return;
       }
       const target = path2.resolve(BACKUP_DIR, path2.basename(summary.lastBackupFile));
-      if (!target.startsWith(BACKUP_DIR + path2.sep) || !fs2.existsSync(target)) {
+      if (!target.startsWith(BACKUP_DIR + path2.sep) || !fs3.existsSync(target)) {
         res.status(404).json({ ok: false, message: "Latest backup file is missing from disk." });
         return;
       }
-      const raw = fs2.readFileSync(target, "utf8");
+      const raw = fs3.readFileSync(target, "utf8");
       const actualChecksum = sha256Hex2(raw);
       const parsed = JSON.parse(raw);
       const valid = Boolean(parsed?.db?.schemaVersion === 11 && Array.isArray(parsed.db.tenants));
@@ -16170,12 +17385,12 @@ async function createApiApp() {
     const isValidWhatsAppE164 = (digits) => {
       return /^[1-9]\d{6,14}$/.test(digits);
     };
-    const sha256Hex2 = (value) => crypto8.createHash("sha256").update(value).digest("hex");
+    const sha256Hex2 = (value) => crypto9.createHash("sha256").update(value).digest("hex");
     const safeEqualsHex = (a, b) => {
       const bufA = Buffer.from(a, "utf8");
       const bufB = Buffer.from(b, "utf8");
       if (bufA.length !== bufB.length) return false;
-      return crypto8.timingSafeEqual(bufA, bufB);
+      return crypto9.timingSafeEqual(bufA, bufB);
     };
     const getOriginForLinks = (req) => {
       const appUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
@@ -16757,9 +17972,9 @@ async function createApiApp() {
         let patientJoinUrl2 = "";
         if (!activeTok || !consultJoinUrl2) {
           const opaqueJoinToken2 = generateOpaqueConsultToken();
-          const tokenHash2 = crypto8.createHash("sha256").update(opaqueJoinToken2, "utf8").digest("hex");
+          const tokenHash2 = crypto9.createHash("sha256").update(opaqueJoinToken2, "utf8").digest("hex");
           existingTokens.push({
-            id: `cjt-${crypto8.randomUUID().slice(0, 12)}`,
+            id: `cjt-${crypto9.randomUUID().slice(0, 12)}`,
             tokenHash: tokenHash2,
             tenantId,
             hospitalId,
@@ -16857,9 +18072,9 @@ async function createApiApp() {
         }
       }
       const opaqueJoinToken = generateOpaqueConsultToken();
-      const tokenHash = crypto8.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+      const tokenHash = crypto9.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
       existingTokens.push({
-        id: `cjt-${crypto8.randomUUID().slice(0, 12)}`,
+        id: `cjt-${crypto9.randomUUID().slice(0, 12)}`,
         tokenHash,
         tenantId,
         hospitalId,
@@ -17465,7 +18680,7 @@ async function createApiApp() {
         );
       } else {
         saved = {
-          id: `dmc-${crypto8.randomUUID().slice(0, 12)}`,
+          id: `dmc-${crypto9.randomUUID().slice(0, 12)}`,
           tenantId: ctx.tenantId,
           hospitalId,
           branchId: docInfo.branchId,
@@ -18090,8 +19305,8 @@ async function createApiApp() {
           room.peers.delete(existingId);
         }
       }
-      const peerId = `${role === "doctor" ? "doc" : "pat"}-${crypto8.randomBytes(6).toString("hex")}`;
-      const peerSecret = crypto8.randomBytes(18).toString("base64url");
+      const peerId = `${role === "doctor" ? "doc" : "pat"}-${crypto9.randomBytes(6).toString("hex")}`;
+      const peerSecret = crypto9.randomBytes(18).toString("base64url");
       room.peers.set(peerId, { peerId, peerSecret, role, displayName, lastSeenMs: nowMs });
       room.updatedMs = nowMs;
       if (tc) {
@@ -18496,8 +19711,8 @@ async function createApiApp() {
         return;
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString();
-      const teleconsultId = `tele-${crypto8.randomBytes(6).toString("hex")}`;
-      const appointmentId = `apt-${crypto8.randomBytes(6).toString("hex")}`;
+      const teleconsultId = `tele-${crypto9.randomBytes(6).toString("hex")}`;
+      const appointmentId = `apt-${crypto9.randomBytes(6).toString("hex")}`;
       const roomCode = `TELE-${(sch.branchId || "HOSP").replace("br-", "").toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
       const appt = {
         id: appointmentId,
@@ -18577,10 +19792,10 @@ async function createApiApp() {
             const expiryHours = Math.max(1, Math.min(168, Number(hospRec.whatsapp?.consultLinkExpiryHours) || 24));
             const expiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1e3).toISOString();
             const opaqueJoinToken = generateOpaqueConsultToken();
-            const tokenHash = crypto8.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+            const tokenHash = crypto9.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
             const encryptedUrl = encryptMeetingUrl(canonicalMeetUrl, getOtpHashSecret());
             existingTokens.push({
-              id: `cjt-${crypto8.randomUUID().slice(0, 12)}`,
+              id: `cjt-${crypto9.randomUUID().slice(0, 12)}`,
               tokenHash,
               tenantId: claims.tenantId,
               hospitalId: sch.hospitalId,
@@ -18708,7 +19923,7 @@ async function createApiApp() {
       const startMs = new Date(startIso).getTime();
       const validStart = Number.isNaN(startMs) ? /* @__PURE__ */ new Date() : new Date(startMs);
       const validEnd = new Date(validStart.getTime() + durationMinutes * 6e4);
-      const requestId = `hms-${teleconsultId || crypto8.randomUUID()}-${Date.now()}`;
+      const requestId = `hms-${teleconsultId || crypto9.randomUUID()}-${Date.now()}`;
       try {
         const gResp = await fetch(
           `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1`,
@@ -18954,7 +20169,7 @@ async function createApiApp() {
         result = {
           ok: true,
           provider: "manual",
-          meetingId: `manual-${crypto8.randomBytes(6).toString("hex")}`,
+          meetingId: `manual-${crypto9.randomBytes(6).toString("hex")}`,
           meetingUrl: check.normalizedUrl,
           status: "created"
         };
@@ -19029,13 +20244,13 @@ async function createApiApp() {
       const hospRec = serverIntegrations[hospitalId] || { hospitalId, tenantId: access.tenantId };
       const existingTokens = hospRec.consultJoinTokens || [];
       const existingUrlToken = tc?.consultJoinUrl?.match(/\/(?:consult\/join|teleconsult\/patient)\/([A-Za-z0-9_-]+)/)?.[1] || "";
-      const existingUrlHash = existingUrlToken ? crypto8.createHash("sha256").update(existingUrlToken, "utf8").digest("hex") : "";
+      const existingUrlHash = existingUrlToken ? crypto9.createHash("sha256").update(existingUrlToken, "utf8").digest("hex") : "";
       const nowMsForPreserve = Date.now();
       const canPreserveToken = Boolean(
         isManualDoctorMeet && existingUrlToken && existingUrlHash && teleconsultId && tc && (tc.status === "booked" || tc.status === "patient_waiting" || tc.status === "in_consultation")
       );
       const preservedTok = canPreserveToken ? existingTokens.find(
-        (tok) => tok.teleconsultId === teleconsultId && tok.hospitalId === hospitalId && tok.tenantId === access.tenantId && tok.doctorId === assignedDoctorId && !tok.revokedAt && Date.parse(tok.expiresAt) > nowMsForPreserve && tok.tokenHash.length === existingUrlHash.length && crypto8.timingSafeEqual(Buffer.from(tok.tokenHash, "hex"), Buffer.from(existingUrlHash, "hex"))
+        (tok) => tok.teleconsultId === teleconsultId && tok.hospitalId === hospitalId && tok.tenantId === access.tenantId && tok.doctorId === assignedDoctorId && !tok.revokedAt && Date.parse(tok.expiresAt) > nowMsForPreserve && tok.tokenHash.length === existingUrlHash.length && crypto9.timingSafeEqual(Buffer.from(tok.tokenHash, "hex"), Buffer.from(existingUrlHash, "hex"))
       ) : void 0;
       let opaqueJoinToken;
       let tokenPreserved = false;
@@ -19053,7 +20268,7 @@ async function createApiApp() {
         ];
       } else {
         opaqueJoinToken = generateOpaqueConsultToken();
-        const tokenHash = crypto8.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
+        const tokenHash = crypto9.createHash("sha256").update(opaqueJoinToken, "utf8").digest("hex");
         for (const tok of existingTokens) {
           if (teleconsultId && tok.teleconsultId === teleconsultId && !tok.revokedAt) {
             tok.revokedAt = ts;
@@ -19063,12 +20278,12 @@ async function createApiApp() {
         const slotTime = tc?.slotTime || linkedAppt?.slotTime || "09:00";
         const safePatientName = String(tc?.patientName || linkedAppt?.patientName || req.body?.patientName || "Patient").trim().slice(0, 80);
         existingTokens.push({
-          id: `cjt-${crypto8.randomUUID().slice(0, 12)}`,
+          id: `cjt-${crypto9.randomUUID().slice(0, 12)}`,
           tokenHash,
           tenantId: access.tenantId,
           hospitalId,
           branchId: tc?.branchId || linkedAppt?.branchId || "",
-          teleconsultId: teleconsultId || appointmentId || `tc-${crypto8.randomUUID().slice(0, 8)}`,
+          teleconsultId: teleconsultId || appointmentId || `tc-${crypto9.randomUUID().slice(0, 8)}`,
           appointmentId: appointmentId || tc?.appointmentId || "",
           patientId: tc?.patientId || linkedAppt?.patientId,
           patientName: safePatientName,
@@ -19194,10 +20409,10 @@ async function createApiApp() {
     const resolveConsultJoinToken = (rawToken) => {
       const cleaned = String(rawToken || "").trim();
       if (cleaned.length < 16) return null;
-      const hashHex = crypto8.createHash("sha256").update(cleaned, "utf8").digest("hex");
+      const hashHex = crypto9.createHash("sha256").update(cleaned, "utf8").digest("hex");
       for (const [hospitalId, rec] of Object.entries(serverIntegrations)) {
         const tok = (rec.consultJoinTokens || []).find(
-          (t) => t.tokenHash.length === hashHex.length && crypto8.timingSafeEqual(Buffer.from(t.tokenHash, "hex"), Buffer.from(hashHex, "hex"))
+          (t) => t.tokenHash.length === hashHex.length && crypto9.timingSafeEqual(Buffer.from(t.tokenHash, "hex"), Buffer.from(hashHex, "hex"))
         );
         if (tok) {
           return { hospitalId, rec, tok };
@@ -19776,7 +20991,7 @@ async function createApiApp() {
         variables
       });
       const logEntry = {
-        id: `wa-${crypto8.randomUUID().slice(0, 10)}`,
+        id: `wa-${crypto9.randomUUID().slice(0, 10)}`,
         tenantId: access.tenantId,
         hospitalId,
         branchId: req.body?.branchId ? String(req.body.branchId) : void 0,
@@ -19962,7 +21177,7 @@ async function createApiApp() {
         variables: input.variables
       });
       const logEntry = {
-        id: `wa-${crypto8.randomUUID().slice(0, 10)}`,
+        id: `wa-${crypto9.randomUUID().slice(0, 10)}`,
         tenantId: input.tenantId,
         hospitalId: input.hospitalId,
         branchId: input.branchId,
@@ -20178,7 +21393,7 @@ async function createApiApp() {
         (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
       );
       const departmentName = departmentNameInput || opdSch?.departmentName || doctor.departmentName || "General Medicine";
-      const guestPatId = `pat-gst-${crypto8.randomUUID().slice(0, 8)}`;
+      const guestPatId = `pat-gst-${crypto9.randomUUID().slice(0, 8)}`;
       const uhidSeq = (serverDb.patients || []).filter((p) => p.tenantId === hosp.tenantId).length + 1;
       const uhid = `${branch.code}/GST/${String(uhidSeq).padStart(5, "0")}`;
       const newPatient = {
@@ -20208,7 +21423,7 @@ async function createApiApp() {
         deletedAt: null
       };
       serverDb.patients.unshift(newPatient);
-      const aptId = `apt-gst-${crypto8.randomUUID().slice(0, 8)}`;
+      const aptId = `apt-gst-${crypto9.randomUUID().slice(0, 8)}`;
       const newApt = {
         id: aptId,
         tenantId: hosp.tenantId,
@@ -20241,8 +21456,8 @@ async function createApiApp() {
         const teleSch = (serverDb.teleconsultSchedules || []).find(
           (s) => s.tenantId === hosp.tenantId && s.doctorId === doctor.id && s.deletedAt === null
         );
-        teleconsultId = `tc-gst-${crypto8.randomUUID().slice(0, 8)}`;
-        const roomCode = `GST-${crypto8.randomBytes(3).toString("hex").toUpperCase()}`;
+        teleconsultId = `tc-gst-${crypto9.randomUUID().slice(0, 8)}`;
+        const roomCode = `GST-${crypto9.randomBytes(3).toString("hex").toUpperCase()}`;
         serverDb.teleconsultSessions.unshift({
           id: teleconsultId,
           tenantId: hosp.tenantId,
@@ -20277,12 +21492,12 @@ async function createApiApp() {
           deletedAt: null
         });
       }
-      const rawTrackingToken = crypto8.randomBytes(24).toString("base64url");
-      const rawInviteToken = crypto8.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto9.randomBytes(24).toString("base64url");
+      const rawInviteToken = crypto9.randomBytes(24).toString("base64url");
       const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
-      const handoffCode = String(crypto8.randomInt(1e5, 999999));
+      const handoffCode = String(crypto9.randomInt(1e5, 999999));
       const inviteRecord = {
-        id: `ginv-${crypto8.randomUUID().slice(0, 8)}`,
+        id: `ginv-${crypto9.randomUUID().slice(0, 8)}`,
         tenantId: hosp.tenantId,
         hospitalId: hosp.id,
         branchId: branch.id,
@@ -20486,8 +21701,8 @@ async function createApiApp() {
         res.status(429).json({ code: "RATE_LIMITED", message: "Please wait 30 seconds before requesting another OTP." });
         return;
       }
-      const otpCode = String(crypto8.randomInt(1e5, 999999));
-      const salt = crypto8.randomBytes(16).toString("hex");
+      const otpCode = String(crypto9.randomInt(1e5, 999999));
+      const salt = crypto9.randomBytes(16).toString("hex");
       const otpHash = sha256Hex2(`${salt}:${otpCode}`);
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       invite.otpHash = otpHash;
@@ -20727,9 +21942,9 @@ async function createApiApp() {
       const pat = (serverDb.patients || []).find((p) => p.id === apt.patientId);
       const hosp = (serverDb.hospitals || []).find((h) => h.id === hospitalId);
       const tc = (serverDb.teleconsultSessions || []).find((t) => t.appointmentId === apt.id && t.deletedAt === null);
-      const rawInviteToken = crypto8.randomBytes(24).toString("base64url");
-      const rawTrackingToken = crypto8.randomBytes(24).toString("base64url");
-      const handoffCode = String(crypto8.randomInt(1e5, 999999));
+      const rawInviteToken = crypto9.randomBytes(24).toString("base64url");
+      const rawTrackingToken = crypto9.randomBytes(24).toString("base64url");
+      const handoffCode = String(crypto9.randomInt(1e5, 999999));
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       const expiresAt = new Date(Date.now() + 1e3 * 60 * 60 * 24 * 7).toISOString();
       const waPhone = normalizePhoneE164(recipientPhoneOverride || pat?.mobile || "");
@@ -20745,7 +21960,7 @@ async function createApiApp() {
         invite.updatedAt = ts;
       } else {
         invite = {
-          id: `ginv-${crypto8.randomUUID().slice(0, 8)}`,
+          id: `ginv-${crypto9.randomUUID().slice(0, 8)}`,
           tenantId: access.tenantId,
           hospitalId,
           branchId: apt.branchId,
@@ -21174,7 +22389,7 @@ async function createApiApp() {
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString();
       const submission = {
-        id: `pmsub-${crypto8.randomUUID().slice(0, 12)}`,
+        id: `pmsub-${crypto9.randomUUID().slice(0, 12)}`,
         tenantId: access.tenantId,
         hospitalId,
         branchId: String(body.branchId || "").trim() || void 0,
@@ -21758,11 +22973,11 @@ async function createApiApp() {
       hashPasswordScrypt,
       verifyPasswordScrypt,
       signToken: (payload, ttlSeconds) => {
-        const jti = crypto8.randomUUID();
+        const jti = crypto9.randomUUID();
         const ttl = typeof ttlSeconds === "number" && ttlSeconds > 0 ? ttlSeconds : 60 * 60 * 12;
         const exp = Math.floor(Date.now() / 1e3) + ttl;
         const fullPayload = Buffer.from(JSON.stringify({ ...payload, jti, exp })).toString("base64url");
-        const sig = crypto8.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
+        const sig = crypto9.createHmac("sha256", TOKEN_SECRET).update(fullPayload).digest("base64url");
         return { token: `${fullPayload}.${sig}`, jti, exp };
       },
       verifyToken,
@@ -22083,5 +23298,7 @@ async function createApiApp() {
   return app;
 }
 export {
-  createApiApp
+  PG_BUNDLE_VERSION,
+  createApiApp,
+  getPgSafeDiagnostics
 };

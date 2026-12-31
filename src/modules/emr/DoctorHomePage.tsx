@@ -14,7 +14,7 @@ import {
   Video,
 } from 'lucide-react';
 import { api } from '../../api';
-import { flushSyncNow, pullServerSnapshot } from '../../api/cloudSync';
+import { checkServerRevision, flushSyncNow, pullServerSnapshot } from '../../api/cloudSync';
 import { doctorMeetingLinksClient } from '../../api/doctorMeetingLinksClient';
 import { integrationsClient } from '../../api/integrationsClient';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -76,12 +76,13 @@ export function DoctorHomePage() {
     if (!session?.hospitalId) return;
     let active = true;
     const syncId = window.setInterval(() => {
-      void pullServerSnapshot(false)
+      if (document.visibilityState === 'hidden') return;
+      void checkServerRevision()
         .then((updated) => {
           if (active && updated) setTick((x) => x + 1);
         })
         .catch(() => {});
-    }, 8000);
+    }, 20_000);
     return () => {
       active = false;
       window.clearInterval(syncId);

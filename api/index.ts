@@ -20,11 +20,24 @@ function normalizeVercelUrl(req: IncomingMessage): void {
   }
 }
 
-function sendJsonError(res: ServerResponse, status: number, code: string, message: string): void {
+type ServerMod = {
+  createApiApp: ApiAppFactory;
+  getPgSafeDiagnostics?: (err?: unknown) => Record<string, unknown>;
+};
+
+let serverMod: ServerMod | null = null;
+
+function sendJsonError(
+  res: ServerResponse,
+  status: number,
+  code: string,
+  message: string,
+  diagnostics?: Record<string, unknown>
+): void {
   if (res.headersSent) return;
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
-  res.end(JSON.stringify({ code, message }));
+  res.end(JSON.stringify(diagnostics ? { code, message, diagnostics } : { code, message }));
 }
 
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -40,16 +53,28 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   try {
     if (!appPromise) {
       appPromise = (async () => {
-        const mod = (await import('./_server.mjs')) as { createApiApp: ApiAppFactory };
+        const mod = (await import('./_server.mjs')) as ServerMod;
+        serverMod = mod;
         return mod.createApiApp();
       })();
     }
     app = await appPromise;
   } catch (err) {
     appPromise = null;
-    const msg = err instanceof Error ? err.message : 'Server initialization failed.';
-    console.error('[taqvion] vercel boot error:', err);
-    sendJsonError(res, 500, 'SERVER_BOOT_ERROR', msg);
+    const diagnostics = serverMod?.getPgSafeDiagnostics
+      ? serverMod.getPgSafeDiagnostics(err)
+      : { errorCode: 'BOOT_FAILED' };
+    const safeCode = typeof diagnostics.errorCode === 'string' && diagnostics.errorCode
+      ? diagnostics.errorCode
+      : 'BOOT_FAILED';
+    console.error('[taqvion] vercel boot error:', safeCode);
+    sendJsonError(
+      res,
+      500,
+      'SERVER_BOOT_ERROR',
+      `Server initialization failed (${safeCode}).`,
+      diagnostics
+    );
     return;
   }
 

@@ -89,6 +89,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (!session?.isDemoAccess) return;
     let active = true;
     const check = () => {
+      if (document.visibilityState === 'hidden') return;
       void refreshDemoSessionAsync().then((res) => {
         if (!active) return;
         if (!res.ok) {
@@ -101,12 +102,12 @@ export function AppShell({ children }: { children: ReactNode }) {
       });
     };
     check();
-    const timer = window.setInterval(check, 30_000);
+    const timer = window.setInterval(check, 60_000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [session?.isDemoAccess, location.pathname, refreshDemoSessionAsync, pushToast]);
+  }, [session?.isDemoAccess, refreshDemoSessionAsync, pushToast]);
 
   return (
     <div className="min-h-screen flex bg-[#F5F7FA] text-[#020B2D]">

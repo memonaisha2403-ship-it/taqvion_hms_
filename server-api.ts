@@ -3,7 +3,23 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
-import { getPgMetaRevision, isPgEnabled, loadOrCreatePgSecret, loadPgBundle, savePgEntries } from './server/pgStore';
+import {
+  checkPgHealth,
+  getPgMetaRevision,
+  getPgMetrics,
+  getPgSafeDiagnostics,
+  isPgEnabled,
+  loadOrCreatePgSecret,
+  loadPgAuxKey,
+  loadPgChangesSince,
+  loadPgInitialState,
+  PG_BUNDLE_VERSION,
+  savePgIncremental,
+  type PgAuxKey,
+  type PgRecordDelete,
+  type PgRecordUpsert,
+} from './server/pgStore';
+export { getPgSafeDiagnostics, PG_BUNDLE_VERSION };
 import {
   checkGeminiHealth,
   isAuthorizedForAiPanel,
@@ -432,8 +448,121 @@ let serverMeta: ServerMeta = { revision: 1, updatedAt: new Date().toISOString(),
 let serverIntegrations: Record<string, HospitalIntegrationSecretRecord> = {};
 let serverOtpState: OtpStateStore = createEmptyOtpState();
 let pgLoaded = false;
+let pgForceFullReload = false;
 let pgLastCredsUpdatedAt: string | null = null;
+let pgLastIntegrationsUpdatedAt: string | null = null;
+let pgLastOtpUpdatedAt: string | null = null;
+let pgLastDemoAccessUpdatedAt: string | null = null;
+let pgLastRevisionCheckMs = 0;
+let pgSnapshotGeneration = 0;
+let recordRevisions = new Map<string, Map<string, number>>();
+let lastPersistedFingerprints = new Map<string, Map<string, string>>();
 const pendingPgDirty = new Set<'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'>();
+
+function recordFingerprint(rec: Record<string, unknown>): string {
+  return JSON.stringify(rec);
+}
+
+function rebuildDbTracking(db: HmsDatabase, defaultRevision: number, existingRevs?: Map<string, Map<string, number>>): void {
+  const nextRevs = new Map<string, Map<string, number>>();
+  const nextFingerprints = new Map<string, Map<string, string>>();
+  for (const [col, val] of Object.entries(db as unknown as Record<string, unknown>)) {
+    if (!Array.isArray(val)) continue;
+    const revMap = new Map<string, number>();
+    const fpMap = new Map<string, string>();
+    const prevColRevs = existingRevs?.get(col);
+    for (const item of val) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+      if (!id) continue;
+      revMap.set(id, prevColRevs?.get(id) ?? defaultRevision);
+      fpMap.set(id, recordFingerprint(rec));
+    }
+    nextRevs.set(col, revMap);
+    nextFingerprints.set(col, fpMap);
+  }
+  recordRevisions = nextRevs;
+  lastPersistedFingerprints = nextFingerprints;
+}
+
+function computeDbDiffForPg(db: HmsDatabase): { upserts: PgRecordUpsert[]; deletes: PgRecordDelete[] } {
+  const upserts: PgRecordUpsert[] = [];
+  const deletes: PgRecordDelete[] = [];
+  const seenCols = new Set<string>();
+
+  for (const [collection, val] of Object.entries(db as unknown as Record<string, unknown>)) {
+    if (!Array.isArray(val)) continue;
+    seenCols.add(collection);
+    const prevFpMap = lastPersistedFingerprints.get(collection) ?? new Map<string, string>();
+    const currentIds = new Set<string>();
+
+    for (const item of val) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+      if (!id) continue;
+      currentIds.add(id);
+      const fp = recordFingerprint(rec);
+      if (prevFpMap.get(id) !== fp) {
+        const tenantId =
+          collection === 'tenants'
+            ? id
+            : typeof rec.tenantId === 'string' && rec.tenantId.trim()
+              ? rec.tenantId.trim()
+              : null;
+        const deletedAt = typeof rec.deletedAt === 'string' && rec.deletedAt.trim() ? rec.deletedAt : null;
+        upserts.push({ collection, id, tenantId, deletedAt, payload: rec });
+      }
+    }
+
+    for (const prevId of prevFpMap.keys()) {
+      if (!currentIds.has(prevId)) {
+        deletes.push({ collection, id: prevId });
+      }
+    }
+  }
+
+  for (const [collection, prevFpMap] of lastPersistedFingerprints.entries()) {
+    if (seenCols.has(collection)) continue;
+    for (const prevId of prevFpMap.keys()) {
+      deletes.push({ collection, id: prevId });
+    }
+  }
+
+  return { upserts, deletes };
+}
+
+function commitTrackingFromDiff(
+  upserts: PgRecordUpsert[],
+  deletes: PgRecordDelete[],
+  revision: number
+): void {
+  for (const u of upserts) {
+    let revMap = recordRevisions.get(u.collection);
+    if (!revMap) {
+      revMap = new Map<string, number>();
+      recordRevisions.set(u.collection, revMap);
+    }
+    revMap.set(u.id, revision);
+
+    let fpMap = lastPersistedFingerprints.get(u.collection);
+    if (!fpMap) {
+      fpMap = new Map<string, string>();
+      lastPersistedFingerprints.set(u.collection, fpMap);
+    }
+    fpMap.set(u.id, recordFingerprint(u.payload));
+  }
+  for (const d of deletes) {
+    recordRevisions.get(d.collection)?.delete(d.id);
+    lastPersistedFingerprints.get(d.collection)?.delete(d.id);
+  }
+}
+
+function markLocalDbRevisions(revision: number): void {
+  const { upserts, deletes } = computeDbDiffForPg(serverDb);
+  commitTrackingFromDiff(upserts, deletes, revision);
+}
 
 function getOtpHashSecret(): string {
   const fromEnv = normalizeEnvValue(process.env.OTP_HASH_SECRET);
@@ -454,18 +583,47 @@ async function flushPgWrites(): Promise<void> {
   if (!isPgEnabled() || pendingPgDirty.size === 0) return;
   const keys = [...pendingPgDirty];
   pendingPgDirty.clear();
-  const entries: { key: 'db' | 'creds' | 'meta' | 'integrations' | 'otp_state'; value: unknown }[] = [];
+
+  const shouldWriteDb = keys.includes('db') && Boolean(serverDb);
+  const diff = shouldWriteDb
+    ? computeDbDiffForPg(serverDb)
+    : { upserts: [] as PgRecordUpsert[], deletes: [] as PgRecordDelete[] };
+
+  const auxEntries: { key: PgAuxKey; value: unknown }[] = [];
   for (const k of keys) {
-    if (k === 'db' && serverDb) entries.push({ key: 'db', value: serverDb });
-    if (k === 'creds') entries.push({ key: 'creds', value: serverCreds });
-    if (k === 'meta') entries.push({ key: 'meta', value: serverMeta });
-    if (k === 'integrations') entries.push({ key: 'integrations', value: serverIntegrations });
-    if (k === 'otp_state') entries.push({ key: 'otp_state', value: serverOtpState });
+    if (k === 'creds') auxEntries.push({ key: 'creds', value: serverCreds });
+    if (k === 'integrations') auxEntries.push({ key: 'integrations', value: serverIntegrations });
+    if (k === 'otp_state') auxEntries.push({ key: 'otp_state', value: serverOtpState });
   }
+
+  // Skip no-op flush if nothing actually changed in DB rows, aux blobs, or meta
+  if (diff.upserts.length === 0 && diff.deletes.length === 0 && auxEntries.length === 0 && !keys.includes('meta')) {
+    return;
+  }
+
   try {
-    await savePgEntries(entries);
+    const saved = await savePgIncremental({
+      revision: serverMeta.revision,
+      schemaVersion: serverDb?.schemaVersion ?? 11,
+      auditSequence: serverDb?.auditSequence ?? 0,
+      meta: serverMeta as unknown as Record<string, unknown>,
+      upserts: diff.upserts,
+      deletes: diff.deletes,
+      auxEntries,
+    });
+    serverMeta.revision = saved.revision;
+    serverMeta.updatedAt = saved.updatedAt;
+    if (saved.credsUpdatedAt) pgLastCredsUpdatedAt = saved.credsUpdatedAt;
+    if (saved.integrationsUpdatedAt) pgLastIntegrationsUpdatedAt = saved.integrationsUpdatedAt;
+    if (saved.otpUpdatedAt) pgLastOtpUpdatedAt = saved.otpUpdatedAt;
+    if (saved.demoAccessUpdatedAt) pgLastDemoAccessUpdatedAt = saved.demoAccessUpdatedAt;
+    if (shouldWriteDb) {
+      commitTrackingFromDiff(diff.upserts, diff.deletes, saved.revision);
+    }
+    pgLastRevisionCheckMs = Date.now();
   } catch (err) {
-    keys.forEach((k) => pendingPgDirty.add(k));
+    // Force full reload on next request so instance never serves uncommitted local state as authoritative
+    pgForceFullReload = true;
     throw err;
   }
 }
@@ -980,6 +1138,7 @@ function loadServerState(): void {
         serverDb = parsed;
         syncCredsFromUsers(serverDb.users);
         reconcileFounderAccount();
+        rebuildDbTracking(serverDb, serverMeta.revision);
         if (listBackupFiles().length === 0) {
           createBackupSnapshot('auto', true);
         }
@@ -992,12 +1151,40 @@ function loadServerState(): void {
   serverDb = buildSeedDatabase();
   syncCredsFromUsers(serverDb.users);
   reconcileFounderAccount();
+  rebuildDbTracking(serverDb, serverMeta.revision);
   writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
   writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
   createBackupSnapshot('auto', true);
 }
 
-async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
+function applyOtpStateValue(rawOtp: unknown): void {
+  if (!rawOtp || typeof rawOtp !== 'object') return;
+  const o = rawOtp as Partial<OtpStateStore>;
+  serverOtpState = {
+    version: 1,
+    challenges: Array.isArray(o.challenges) ? o.challenges : [],
+    mobileLimits: o.mobileLimits && typeof o.mobileLimits === 'object' ? o.mobileLimits : {},
+    ipLimits: o.ipLimits && typeof o.ipLimits === 'object' ? o.ipLimits : {},
+    dailyCounter:
+      o.dailyCounter && typeof o.dailyCounter.dateKey === 'string'
+        ? o.dailyCounter
+        : { dateKey: todayDateKey(), count: 0 },
+  };
+}
+
+function applyMetaObject(m: Record<string, unknown>): void {
+  const pm = m as Partial<ServerMeta>;
+  serverMeta = {
+    ...serverMeta,
+    ...pm,
+    revision: typeof pm.revision === 'number' ? pm.revision : serverMeta.revision,
+    updatedAt: typeof pm.updatedAt === 'string' ? pm.updatedAt : serverMeta.updatedAt,
+    processedMutations: Array.isArray(pm.processedMutations) ? pm.processedMutations : [],
+    tombstones: pm.tombstones && typeof pm.tombstones === 'object' ? pm.tombstones : {},
+  };
+}
+
+async function ensurePgStateLoaded(forceCheck = true, bypassTtl = false): Promise<void> {
   if (!isPgEnabled()) return;
   try {
     ensureDataDirs();
@@ -1007,108 +1194,140 @@ async function ensurePgStateLoaded(forceCheck = true): Promise<void> {
   if (!process.env.JWT_SECRET) {
     TOKEN_SECRET = await loadOrCreatePgSecret('jwt_secret', TOKEN_SECRET);
   }
-  if (!pgLoaded) {
-    const bundle = await loadPgBundle();
-    if (bundle) {
-      const parsed = bundle.db as HmsDatabase;
+  if (!pgLoaded || pgForceFullReload) {
+    const initial = await loadPgInitialState();
+    if (initial) {
+      const parsed = initial.db as unknown as HmsDatabase;
       if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
         serverDb = parsed;
-        serverCreds = (bundle.creds || {}) as Record<string, ServerCredEntry>;
-        if (bundle.integrations && typeof bundle.integrations === 'object') {
-          serverIntegrations = bundle.integrations as Record<string, HospitalIntegrationSecretRecord>;
+        serverCreds = (initial.creds || {}) as Record<string, ServerCredEntry>;
+        if (initial.integrations && typeof initial.integrations === 'object') {
+          serverIntegrations = initial.integrations as Record<string, HospitalIntegrationSecretRecord>;
         }
-        if (bundle.otp_state && typeof bundle.otp_state === 'object') {
-          const rawOtp = bundle.otp_state as Partial<OtpStateStore>;
-          serverOtpState = {
-            version: 1,
-            challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
-            mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === 'object' ? rawOtp.mobileLimits : {},
-            ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === 'object' ? rawOtp.ipLimits : {},
-            dailyCounter:
-              rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === 'string'
-                ? rawOtp.dailyCounter
-                : { dateKey: todayDateKey(), count: 0 },
-          };
-        }
-        const m = (bundle.meta || {}) as Partial<ServerMeta>;
-        serverMeta = {
-          revision: typeof m.revision === 'number' ? m.revision : 1,
-          updatedAt: typeof m.updatedAt === 'string' ? m.updatedAt : new Date().toISOString(),
-          processedMutations: Array.isArray(m.processedMutations) ? m.processedMutations : [],
-          tombstones: m.tombstones && typeof m.tombstones === 'object' ? m.tombstones : {},
-          lastBackupAt: m.lastBackupAt ?? null,
-          lastBackupFile: m.lastBackupFile ?? null,
-          lastBackupBytes: m.lastBackupBytes ?? 0,
-          lastBackupChecksum: m.lastBackupChecksum ?? null,
-          backupCount: m.backupCount ?? 0,
-        };
+        applyOtpStateValue(initial.otp_state);
+        applyMetaObject(initial.meta);
+        rebuildDbTracking(serverDb, serverMeta.revision, initial.recordRevisions);
+        pgLastCredsUpdatedAt = initial.metaState.credsUpdatedAt;
+        pgLastIntegrationsUpdatedAt = initial.metaState.integrationsUpdatedAt;
+        pgLastOtpUpdatedAt = initial.metaState.otpUpdatedAt;
+        pgLastDemoAccessUpdatedAt = initial.metaState.demoAccessUpdatedAt;
+        pgForceFullReload = false;
+        pgLoaded = true;
+        pgSnapshotGeneration += 1;
+        pgLastRevisionCheckMs = Date.now();
         const reconciled = reconcileFounderAccount();
         if (reconciled) {
           await flushPgWrites();
         }
-        const info = await getPgMetaRevision();
-        pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
-        pgLoaded = true;
         return;
       }
     }
-    // First-ever boot on empty PostgreSQL database: seed and save cleanly
+    // First-ever boot on empty PostgreSQL database: seed once into normalized tables
     serverDb = buildSeedDatabase();
     serverCreds = {};
     serverMeta = { revision: 1, updatedAt: new Date().toISOString(), processedMutations: [], tombstones: {} };
+    lastPersistedFingerprints = new Map();
+    recordRevisions = new Map();
     syncCredsFromUsers(serverDb.users);
     reconcileFounderAccount();
     markPgDirty('db');
     markPgDirty('creds');
     markPgDirty('meta');
     await flushPgWrites();
-    const info = await getPgMetaRevision();
-    pgLastCredsUpdatedAt = info?.credsUpdatedAt ?? null;
+    pgForceFullReload = false;
     pgLoaded = true;
+    pgSnapshotGeneration += 1;
+    pgLastRevisionCheckMs = Date.now();
     return;
   }
-  if (forceCheck) {
-    const info = await getPgMetaRevision();
-    if (info && (info.revision > serverMeta.revision || (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt))) {
-      const bundle = await loadPgBundle();
-      if (bundle) {
-        const parsed = bundle.db as HmsDatabase;
-        if (parsed && parsed.schemaVersion === 11 && Array.isArray(parsed.tenants)) {
-          serverDb = parsed;
-          serverCreds = (bundle.creds || {}) as Record<string, ServerCredEntry>;
-          if (bundle.integrations && typeof bundle.integrations === 'object') {
-            serverIntegrations = bundle.integrations as Record<string, HospitalIntegrationSecretRecord>;
-          }
-          if (bundle.otp_state && typeof bundle.otp_state === 'object') {
-            const rawOtp = bundle.otp_state as Partial<OtpStateStore>;
-            serverOtpState = {
-              version: 1,
-              challenges: Array.isArray(rawOtp.challenges) ? rawOtp.challenges : [],
-              mobileLimits: rawOtp.mobileLimits && typeof rawOtp.mobileLimits === 'object' ? rawOtp.mobileLimits : {},
-              ipLimits: rawOtp.ipLimits && typeof rawOtp.ipLimits === 'object' ? rawOtp.ipLimits : {},
-              dailyCounter:
-                rawOtp.dailyCounter && typeof rawOtp.dailyCounter.dateKey === 'string'
-                  ? rawOtp.dailyCounter
-                  : { dateKey: todayDateKey(), count: 0 },
-            };
-          }
-          const m = (bundle.meta || {}) as Partial<ServerMeta>;
-          serverMeta = {
-            ...serverMeta,
-            ...m,
-            processedMutations: Array.isArray(m.processedMutations) ? m.processedMutations : [],
-            tombstones: m.tombstones && typeof m.tombstones === 'object' ? m.tombstones : {},
-          };
-          pgLastCredsUpdatedAt = info.credsUpdatedAt ?? pgLastCredsUpdatedAt;
-          const reconciled = reconcileFounderAccount();
-          if (reconciled) {
-            await flushPgWrites();
-            const refreshed = await getPgMetaRevision();
-            pgLastCredsUpdatedAt = refreshed?.credsUpdatedAt ?? pgLastCredsUpdatedAt;
-          }
-        }
+
+  if (!forceCheck) return;
+  // Avoid redundant meta checks during rapid parallel bursts on read-only calls (writes pass bypassTtl=true)
+  if (!bypassTtl && Date.now() - pgLastRevisionCheckMs < 1500) {
+    return;
+  }
+
+  const info = await getPgMetaRevision();
+  pgLastRevisionCheckMs = Date.now();
+  if (!info) return;
+
+  // Incremental record sync — ONLY pulls rows modified after serverMeta.revision
+  if (info.revision > serverMeta.revision) {
+    const delta = await loadPgChangesSince(serverMeta.revision);
+    if (delta) {
+      applyMetaObject(delta.meta);
+      serverMeta.revision = delta.revision;
+      serverMeta.updatedAt = delta.updatedAt;
+      if (delta.auditSequence > (serverDb.auditSequence || 0)) {
+        serverDb.auditSequence = delta.auditSequence;
       }
+      const dbRec = serverDb as unknown as Record<string, unknown>;
+      for (const row of delta.records) {
+        if (!Array.isArray(dbRec[row.collection])) {
+          dbRec[row.collection] = [];
+        }
+        const arr = dbRec[row.collection] as Record<string, unknown>[];
+        const idx = arr.findIndex((item) => item && item.id === row.id);
+        if (idx >= 0) {
+          arr[idx] = row.payload;
+        } else {
+          arr.push(row.payload);
+        }
+        let revMap = recordRevisions.get(row.collection);
+        if (!revMap) {
+          revMap = new Map<string, number>();
+          recordRevisions.set(row.collection, revMap);
+        }
+        revMap.set(row.id, row.revision);
+        let fpMap = lastPersistedFingerprints.get(row.collection);
+        if (!fpMap) {
+          fpMap = new Map<string, string>();
+          lastPersistedFingerprints.set(row.collection, fpMap);
+        }
+        fpMap.set(row.id, recordFingerprint(row.payload));
+      }
+      // Honor tombstones for hard-removed records
+      for (const [col, idMap] of Object.entries(serverMeta.tombstones || {})) {
+        const arr = dbRec[col];
+        if (!Array.isArray(arr) || !idMap) continue;
+        dbRec[col] = arr.filter((r) => {
+          const id = r && typeof r === 'object' ? (r as { id?: unknown }).id : undefined;
+          if (typeof id === 'string' && idMap[id]) {
+            recordRevisions.get(col)?.delete(id);
+            lastPersistedFingerprints.get(col)?.delete(id);
+            return false;
+          }
+          return true;
+        });
+      }
+      pgSnapshotGeneration += 1;
     }
+  }
+
+  // Targeted auxiliary key refreshes (ONLY fetches the specific small key that changed)
+  if (info.credsUpdatedAt && info.credsUpdatedAt !== pgLastCredsUpdatedAt) {
+    const credsRow = await loadPgAuxKey<Record<string, ServerCredEntry>>('creds');
+    if (credsRow && credsRow.value && typeof credsRow.value === 'object') {
+      serverCreds = credsRow.value;
+    }
+    pgLastCredsUpdatedAt = info.credsUpdatedAt;
+  }
+  if (info.integrationsUpdatedAt && info.integrationsUpdatedAt !== pgLastIntegrationsUpdatedAt) {
+    const intRow = await loadPgAuxKey<Record<string, HospitalIntegrationSecretRecord>>('integrations');
+    if (intRow && intRow.value && typeof intRow.value === 'object') {
+      serverIntegrations = intRow.value;
+    }
+    pgLastIntegrationsUpdatedAt = info.integrationsUpdatedAt;
+  }
+  if (info.otpUpdatedAt && info.otpUpdatedAt !== pgLastOtpUpdatedAt) {
+    const otpRow = await loadPgAuxKey<OtpStateStore>('otp_state');
+    if (otpRow) {
+      applyOtpStateValue(otpRow.value);
+    }
+    pgLastOtpUpdatedAt = info.otpUpdatedAt;
+  }
+  if (info.demoAccessUpdatedAt) {
+    pgLastDemoAccessUpdatedAt = info.demoAccessUpdatedAt;
   }
 }
 
@@ -1119,6 +1338,9 @@ function persistServerState(
 ): void {
   serverMeta.revision += 1;
   serverMeta.updatedAt = new Date().toISOString();
+  if (!isPgEnabled()) {
+    markLocalDbRevisions(serverMeta.revision);
+  }
   writeFileAtomic(DB_FILE, JSON.stringify(serverDb));
   writeFileAtomic(META_FILE, JSON.stringify(serverMeta, null, 2));
   createBackupSnapshot('auto', forceBackup);
@@ -1884,12 +2106,14 @@ export async function createApiApp(): Promise<express.Express> {
     next();
   });
 
-  // Keep serverless instances synchronized with PostgreSQL and flush pending writes before response ends
+  // Keep serverless instances synchronized incrementally with PostgreSQL and flush only dirty rows before response ends
   if (isPgEnabled() && !DJANGO_BACKEND_URL) {
     app.use('/api/v1', async (req: Request, res: Response, next) => {
       try {
-        if (req.path !== '/sync/events') {
-          await ensurePgStateLoaded(true);
+        const isWrite = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+        const isSyncCheck = req.path === '/sync/revision' || req.path === '/state/delta' || req.path === '/state/snapshot';
+        if (req.path !== '/sync/events' && req.path !== '/health') {
+          await ensurePgStateLoaded(true, isWrite || isSyncCheck);
         }
         const origJson = res.json.bind(res);
         res.json = ((body: unknown) => {
@@ -1897,24 +2121,37 @@ export async function createApiApp(): Promise<express.Express> {
             return origJson(body);
           }
           flushPgWrites()
-            .then(async () => {
-              const info = await getPgMetaRevision().catch(() => null);
-              if (info?.credsUpdatedAt) pgLastCredsUpdatedAt = info.credsUpdatedAt;
+            .then(() => {
+              // Ensure callers reading revision from sync responses receive the authoritative committed revision
+              if (body && typeof body === 'object' && 'revision' in (body as Record<string, unknown>)) {
+                (body as Record<string, unknown>).revision = serverMeta.revision;
+                (body as Record<string, unknown>).updatedAt = serverMeta.updatedAt;
+              }
               origJson(body);
             })
             .catch((err) => {
-              console.error('[taqvion] pg flush error:', err);
+              const diagnostics = getPgSafeDiagnostics(err);
+              console.error('[taqvion] pg flush error:', diagnostics.errorCode, diagnostics.pgBundleVersion);
               if (!res.headersSent) {
-                res.status(500);
-                origJson({ code: 'STORAGE_ERROR', message: 'Failed to persist changes to database.' });
+                res.status(503);
+                origJson({
+                  code: 'DATABASE_UNAVAILABLE',
+                  message: 'Database write failed. Changes were not saved — please retry.',
+                  diagnostics,
+                });
               }
             });
           return res;
         }) as typeof res.json;
         next();
       } catch (err) {
-        console.error('[taqvion] pg sync error:', err);
-        res.status(503).json({ code: 'DATABASE_UNAVAILABLE', message: 'Database temporarily unavailable. Please try again.' });
+        const diagnostics = getPgSafeDiagnostics(err);
+        console.error('[taqvion] pg sync error:', diagnostics.errorCode, diagnostics.pgBundleVersion);
+        res.status(503).json({
+          code: 'DATABASE_UNAVAILABLE',
+          message: 'Database temporarily unavailable. Please try again.',
+          diagnostics,
+        });
       }
     });
   }
@@ -1943,14 +2180,52 @@ export async function createApiApp(): Promise<express.Express> {
       }
     });
   } else {
-    app.get('/api/v1/health', (_req, res) => {
+    app.get('/api/v1/health', async (_req, res) => {
       const backup = getBackupStatusSummary();
+      if (isPgEnabled()) {
+        const pgHealth = await checkPgHealth();
+        if (!pgHealth.ok) {
+          res.status(503).json({
+            status: 'error',
+            database: 'unavailable',
+            backend: 'vercel-postgresql-store',
+            storageMode: getStorageMode(),
+            error: 'PostgreSQL database is unreachable.',
+            errorCode: pgHealth.diagnostics.errorCode,
+            latencyMs: pgHealth.latencyMs,
+            diagnostics: pgHealth.diagnostics,
+          });
+          return;
+        }
+        res.json({
+          status: 'ok',
+          database: 'connected',
+          backend: 'vercel-postgresql-store',
+          storageMode: getStorageMode(),
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          sseSupported: !IS_VERCEL,
+          dbLatencyMs: pgHealth.latencyMs,
+          sslMode: pgHealth.sslMode,
+          hasCustomCa: pgHealth.hasCustomCa,
+          sourceEnv: pgHealth.sourceEnv,
+          diagnostics: pgHealth.diagnostics,
+          lastBackupAt: backup.lastBackupAt,
+          backupCount: backup.backupCount,
+          connectedClients: sseClients.size,
+          pgMetrics: getPgMetrics(),
+        });
+        return;
+      }
       res.json({
         status: 'ok',
-        backend: isPgEnabled() ? 'vercel-postgresql-store' : 'express-transactional-store',
+        database: 'local',
+        backend: 'express-transactional-store',
         storageMode: getStorageMode(),
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
+        sseSupported: !IS_VERCEL,
+        diagnostics: getPgSafeDiagnostics(),
         lastBackupAt: backup.lastBackupAt,
         backupCount: backup.backupCount,
         connectedClients: sseClients.size,
@@ -1961,13 +2236,15 @@ export async function createApiApp(): Promise<express.Express> {
       const claims = requireAuth(req, res);
       if (!claims) return;
       const backup = getBackupStatusSummary();
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
+        sseSupported: !IS_VERCEL,
         lastBackupAt: backup.lastBackupAt,
         backupCount: backup.backupCount,
         lastBackupChecksum: backup.lastBackupChecksum,
-        backend: 'express-transactional-store',
+        backend: isPgEnabled() ? 'vercel-postgresql-store' : 'express-transactional-store',
       });
     });
 
@@ -1993,11 +2270,12 @@ export async function createApiApp(): Promise<express.Express> {
       res.write(
         `data: ${JSON.stringify({
           type: 'connected',
+          sseSupported: !IS_VERCEL,
           revision: serverMeta.revision,
           updatedAt: serverMeta.updatedAt,
           lastBackupAt: serverMeta.lastBackupAt ?? null,
           backupCount: serverMeta.backupCount ?? listBackupFiles().length,
-          backend: 'express-transactional-store',
+          backend: isPgEnabled() ? 'vercel-postgresql-store' : 'express-transactional-store',
         })}\n\n`
       );
 
@@ -3828,12 +4106,25 @@ export async function createApiApp(): Promise<express.Express> {
     app.get('/api/v1/state/snapshot', (req, res) => {
       const claims = requireAuth(req, res);
       if (!claims) return;
+      const scopeTag = claims.isPatientPortal
+        ? `pat-${claims.patientId || claims.sub}`
+        : claims.isSuperAdmin
+          ? 'super'
+          : `ten-${[...(getAllowedTenantsForClaims(claims) ?? [])].sort().join(',')}`;
+      const etag = `W/"rev-${serverMeta.revision}-${pgSnapshotGeneration}-${scopeTag}"`;
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'no-cache');
+      if (req.headers['if-none-match'] === etag) {
+        res.status(304).end();
+        return;
+      }
       const backup = getBackupStatusSummary();
       if (claims.isPatientPortal) {
         res.json({
           revision: serverMeta.revision,
           updatedAt: serverMeta.updatedAt,
-          backend: 'express-transactional-store',
+          backend: isPgEnabled() ? 'vercel-postgresql-store' : 'express-transactional-store',
+          sseSupported: !IS_VERCEL,
           lastBackupAt: null,
           backupCount: 0,
           lastBackupChecksum: null,
@@ -3845,11 +4136,114 @@ export async function createApiApp(): Promise<express.Express> {
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,
-        backend: 'express-transactional-store',
+        backend: isPgEnabled() ? 'vercel-postgresql-store' : 'express-transactional-store',
+        sseSupported: !IS_VERCEL,
         lastBackupAt: backup.lastBackupAt,
         backupCount: backup.backupCount,
         lastBackupChecksum: backup.lastBackupChecksum,
         db: filterDbForAllowedTenants(serverDb, allowed),
+      });
+    });
+
+    app.get('/api/v1/state/delta', (req, res) => {
+      const claims = requireAuth(req, res);
+      if (!claims) return;
+      const sinceRaw = req.query.sinceRevision;
+      const sinceRevision = typeof sinceRaw === 'string' ? Number.parseInt(sinceRaw, 10) : NaN;
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (!Number.isFinite(sinceRevision) || sinceRevision <= 0 || recordRevisions.size === 0) {
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          fullSnapshotRequired: true,
+        });
+        return;
+      }
+
+      if (sinceRevision >= serverMeta.revision) {
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          unchanged: true,
+          fullSnapshotRequired: false,
+          auditSequence: serverDb.auditSequence || 0,
+          changes: {},
+          tombstones: {},
+          backend: isPgEnabled() ? 'vercel-postgresql-store' : 'express-transactional-store',
+        });
+        return;
+      }
+
+      // Build minimal candidate delta object containing only records with revision > sinceRevision
+      const candidateDb: Record<string, unknown> = {
+        schemaVersion: serverDb.schemaVersion,
+        auditSequence: serverDb.auditSequence || 0,
+        otpChallenges: [],
+      };
+      const dbRec = serverDb as unknown as Record<string, unknown>;
+      for (const [col, revMap] of recordRevisions.entries()) {
+        const arr = dbRec[col];
+        if (!Array.isArray(arr)) continue;
+        const changedIds = new Set<string>();
+        for (const [id, rev] of revMap.entries()) {
+          if (rev > sinceRevision) changedIds.add(id);
+        }
+        if (changedIds.size === 0) continue;
+        candidateDb[col] = arr.filter((item) => {
+          const id = item && typeof item === 'object' ? (item as { id?: unknown }).id : undefined;
+          return typeof id === 'string' && changedIds.has(id);
+        });
+      }
+
+      let scopedChanges: Record<string, Record<string, unknown>[]> = {};
+      if (claims.isPatientPortal) {
+        // Use the exact authoritative patient session filter so zero unauthorized/unreleased records leak
+        const filtered = filterDbForPatientSession(
+          { ...serverDb, ...candidateDb, patients: serverDb.patients, tenants: serverDb.tenants, hospitals: serverDb.hospitals, branches: serverDb.branches, memberships: serverDb.memberships, roles: serverDb.roles, users: serverDb.users } as HmsDatabase,
+          claims
+        );
+        const filteredRec = filtered as unknown as Record<string, unknown>;
+        for (const col of Object.keys(candidateDb)) {
+          if (col === 'schemaVersion' || col === 'auditSequence' || col === 'otpChallenges') continue;
+          const rows = filteredRec[col];
+          if (Array.isArray(rows) && rows.length > 0) {
+            scopedChanges[col] = rows as Record<string, unknown>[];
+          }
+        }
+      } else {
+        const allowed = getAllowedTenantsForClaims(claims);
+        const filtered = filterDbForAllowedTenants(
+          {
+            ...candidateDb,
+            branches: Array.isArray(candidateDb.branches) ? candidateDb.branches : serverDb.branches,
+            memberships: Array.isArray(candidateDb.memberships) ? candidateDb.memberships : serverDb.memberships,
+          } as HmsDatabase,
+          allowed
+        );
+        const filteredRec = filtered as unknown as Record<string, unknown>;
+        for (const col of Object.keys(candidateDb)) {
+          if (col === 'schemaVersion' || col === 'auditSequence' || col === 'otpChallenges') continue;
+          const rows = filteredRec[col];
+          if (Array.isArray(rows) && rows.length > 0) {
+            scopedChanges[col] = rows as Record<string, unknown>[];
+          }
+        }
+      }
+
+      const backup = getBackupStatusSummary();
+      res.json({
+        revision: serverMeta.revision,
+        updatedAt: serverMeta.updatedAt,
+        unchanged: false,
+        fullSnapshotRequired: false,
+        auditSequence: serverDb.auditSequence || 0,
+        lastBackupAt: claims.isPatientPortal ? null : backup.lastBackupAt,
+        backupCount: claims.isPatientPortal ? 0 : backup.backupCount,
+        lastBackupChecksum: claims.isPatientPortal ? null : backup.lastBackupChecksum,
+        changes: scopedChanges,
+        tombstones: serverMeta.tombstones || {},
+        backend: isPgEnabled() ? 'vercel-postgresql-store' : 'express-transactional-store',
       });
     });
 
@@ -3867,11 +4261,22 @@ export async function createApiApp(): Promise<express.Express> {
 
       const mutationId = String(req.body?.clientMutationId || '').trim();
       const sourceClientId = String(req.body?.clientId || req.headers['x-client-id'] || '').trim();
-      const incoming = req.body?.db as HmsDatabase | undefined;
+      const preferDelta = req.body?.preferDelta === true;
+      const incomingDelta = req.body?.delta && typeof req.body.delta === 'object'
+        ? (req.body.delta as Record<string, unknown[]>)
+        : undefined;
+      const incomingDb = req.body?.db as HmsDatabase | undefined;
       const incomingTombstones = req.body?.tombstones as Record<string, Record<string, string>> | undefined;
 
-      if (!incoming || incoming.schemaVersion !== 11 || !Array.isArray(incoming.tenants)) {
-        res.status(400).json({ code: 'INVALID_PAYLOAD', message: 'Expected valid HmsDatabase v11 payload.' });
+      // Support both incremental `delta` payloads and legacy full `db` payloads
+      const incoming: Record<string, unknown> | null = incomingDelta
+        ? { schemaVersion: 11, ...incomingDelta }
+        : incomingDb && incomingDb.schemaVersion === 11 && Array.isArray(incomingDb.tenants)
+          ? (incomingDb as unknown as Record<string, unknown>)
+          : null;
+
+      if (!incoming) {
+        res.status(400).json({ code: 'INVALID_PAYLOAD', message: 'Expected valid delta or HmsDatabase v11 payload.' });
         return;
       }
 
@@ -3892,7 +4297,8 @@ export async function createApiApp(): Promise<express.Express> {
 
       // Build branch -> tenant lookup across both existing and incoming records
       const branchToTenant = new Map<string, string>();
-      for (const br of [...(serverDb.branches || []), ...(incoming.branches || [])]) {
+      const incomingBranches = Array.isArray(incoming.branches) ? (incoming.branches as { id?: string; tenantId?: string }[]) : [];
+      for (const br of [...(serverDb.branches || []), ...incomingBranches]) {
         if (br?.id && br?.tenantId) branchToTenant.set(br.id, br.tenantId);
       }
 
@@ -3921,7 +4327,7 @@ export async function createApiApp(): Promise<express.Express> {
       const nextDb: Record<string, unknown> = {
         ...serverDb,
         schemaVersion: 11,
-        auditSequence: Math.max(serverDb.auditSequence || 0, incoming.auditSequence || 0),
+        auditSequence: Math.max(serverDb.auditSequence || 0, typeof incoming.auditSequence === 'number' ? incoming.auditSequence : 0),
       };
 
       let totalMerged = 0;
@@ -4004,6 +4410,59 @@ export async function createApiApp(): Promise<express.Express> {
       }
 
       const backup = getBackupStatusSummary();
+      if (preferDelta) {
+        const baseRevRaw = Number(req.body?.baseRevision);
+        const sinceRev = Number.isFinite(baseRevRaw) && baseRevRaw > 0 ? baseRevRaw : Math.max(0, serverMeta.revision - 1);
+        const candidateDelta: Record<string, unknown> = {
+          schemaVersion: serverDb.schemaVersion,
+          auditSequence: serverDb.auditSequence || 0,
+          otpChallenges: [],
+        };
+        const dbRec = serverDb as unknown as Record<string, unknown>;
+        for (const [col, revMap] of recordRevisions.entries()) {
+          const arr = dbRec[col];
+          if (!Array.isArray(arr)) continue;
+          const changedIds = new Set<string>();
+          for (const [id, rev] of revMap.entries()) {
+            if (rev > sinceRev) changedIds.add(id);
+          }
+          if (changedIds.size === 0) continue;
+          candidateDelta[col] = arr.filter((item) => {
+            const id = item && typeof item === 'object' ? (item as { id?: unknown }).id : undefined;
+            return typeof id === 'string' && changedIds.has(id);
+          });
+        }
+        const filteredDelta = filterDbForAllowedTenants(
+          {
+            ...candidateDelta,
+            branches: Array.isArray(candidateDelta.branches) ? candidateDelta.branches : serverDb.branches,
+            memberships: Array.isArray(candidateDelta.memberships) ? candidateDelta.memberships : serverDb.memberships,
+          } as HmsDatabase,
+          allowed
+        ) as unknown as Record<string, unknown>;
+        const deltaOut: Record<string, Record<string, unknown>[]> = {};
+        for (const col of Object.keys(candidateDelta)) {
+          if (col === 'schemaVersion' || col === 'auditSequence' || col === 'otpChallenges') continue;
+          const rows = filteredDelta[col];
+          if (Array.isArray(rows) && rows.length > 0) {
+            deltaOut[col] = rows as Record<string, unknown>[];
+          }
+        }
+        res.json({
+          revision: serverMeta.revision,
+          updatedAt: serverMeta.updatedAt,
+          deduplicated: false,
+          mergedCount: totalMerged,
+          conflictsResolved: totalConflictsResolved,
+          lastBackupAt: backup.lastBackupAt,
+          backupCount: backup.backupCount,
+          lastBackupChecksum: backup.lastBackupChecksum,
+          delta: deltaOut,
+          tombstones: serverMeta.tombstones || {},
+          auditSequence: serverDb.auditSequence || 0,
+        });
+        return;
+      }
       res.json({
         revision: serverMeta.revision,
         updatedAt: serverMeta.updatedAt,

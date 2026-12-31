@@ -665,6 +665,73 @@ export function replaceDbFromServer(db: HmsDatabase): void {
   notifyRemoteSyncListeners();
 }
 
+/** Merge incremental server record delta + tombstones without triggering an echo upload. */
+export function applyDeltaFromServer(
+  changes: Record<string, Record<string, unknown>[]>,
+  tombstones?: Record<string, Record<string, string>>,
+  auditSequence?: number
+): number {
+  const current = getDb();
+  const rec = current as unknown as Record<string, unknown>;
+  let applied = 0;
+
+  if (typeof auditSequence === 'number' && auditSequence > current.auditSequence) {
+    current.auditSequence = auditSequence;
+  }
+
+  for (const [collection, rows] of Object.entries(changes || {})) {
+    if (!Array.isArray(rows) || rows.length === 0) continue;
+    const existingArr = Array.isArray(rec[collection])
+      ? (rec[collection] as Record<string, unknown>[])
+      : [];
+    const byId = new Map<string, number>();
+    for (let i = 0; i < existingArr.length; i += 1) {
+      const id = existingArr[i]?.id;
+      if (typeof id === 'string') byId.set(id, i);
+    }
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const id = row.id;
+      if (typeof id !== 'string') continue;
+      const idx = byId.get(id);
+      if (idx !== undefined) {
+        existingArr[idx] = row;
+      } else {
+        existingArr.push(row);
+        byId.set(id, existingArr.length - 1);
+      }
+      applied += 1;
+    }
+    rec[collection] = existingArr;
+  }
+
+  if (tombstones && typeof tombstones === 'object') {
+    for (const [collection, idMap] of Object.entries(tombstones)) {
+      if (!idMap || typeof idMap !== 'object') continue;
+      const existingArr = rec[collection];
+      if (!Array.isArray(existingArr)) continue;
+      const filtered = existingArr.filter((item) => {
+        const id = item && typeof item === 'object' ? (item as { id?: unknown }).id : undefined;
+        if (typeof id === 'string' && idMap[id]) {
+          applied += 1;
+          return false;
+        }
+        return true;
+      });
+      rec[collection] = filtered;
+    }
+  }
+
+  if (applied > 0) {
+    cachedDb = normalizeDbShape(current);
+    getStorageAdapter().setItem(DB_STORAGE_KEY, JSON.stringify(cachedDb));
+    broadcastOpdSync();
+    notifyDbListeners();
+    notifyRemoteSyncListeners();
+  }
+  return applied;
+}
+
 export function resetDbToSeed(): HmsDatabase {
   const fresh = buildSeedDatabase();
   persistDb(fresh);

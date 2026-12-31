@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from '../../api';
-import { flushSyncNow, getCloudSyncStatus, pullServerSnapshot, subscribeCloudSync, type CloudSyncStatus } from '../../api/cloudSync';
+import { checkServerRevision, flushSyncNow, getCloudSyncStatus, pullServerSnapshot, subscribeCloudSync, type CloudSyncStatus } from '../../api/cloudSync';
 import { integrationsClient } from '../../api/integrationsClient';
 import { doctorMeetingLinksClient, type ActiveConsultationSummary } from '../../api/doctorMeetingLinksClient';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -509,12 +509,13 @@ export function TelemedicinePage() {
     if (!session?.hospitalId || tab !== 'queue') return;
     let active = true;
     const syncId = window.setInterval(() => {
-      void pullServerSnapshot(false)
+      if (document.visibilityState === 'hidden') return;
+      void checkServerRevision()
         .then((updated) => {
           if (active && updated) setTick((t) => t + 1);
         })
         .catch(() => {});
-    }, 8000);
+    }, 20_000);
     return () => {
       active = false;
       window.clearInterval(syncId);
